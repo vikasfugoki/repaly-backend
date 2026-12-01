@@ -220,6 +220,20 @@ export class WhatsappController {
     }
   }
 
+  /** Uploads a photo to WhatsApp for a broadcast of a template with a photo header. */
+  @WhatsappResourceType('account')
+  @Post(':accountId/media')
+  async uploadPhoto(
+    @Param('accountId') accountId: string,
+    @Body() body: { base64: string; mimeType: string },
+  ) {
+    try {
+      return await this.whatsappAccountService.uploadPhoto(accountId, body);
+    } catch (error) {
+      throw this.toHttpException(error, 'Failed to upload the photo to WhatsApp');
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Broadcasts (one batch = one uploaded Excel file or one contact selection)
   // ---------------------------------------------------------------------------
@@ -228,7 +242,13 @@ export class WhatsappController {
   @Post(':accountId/broadcasts/preview')
   async previewBroadcast(
     @Param('accountId') accountId: string,
-    @Body() body: { templateName: string; language: string; fileBase64: string },
+    @Body()
+    body: {
+      templateName: string;
+      language: string;
+      fileBase64: string;
+      headerMediaId?: string;
+    },
   ) {
     try {
       return await this.whatsappBroadcastService.preview(accountId, body);
@@ -241,7 +261,13 @@ export class WhatsappController {
   @Post(':accountId/broadcasts/from-contacts')
   async previewBroadcastFromContacts(
     @Param('accountId') accountId: string,
-    @Body() body: { templateName: string; language: string; contacts: SelectedContact[] },
+    @Body()
+    body: {
+      templateName: string;
+      language: string;
+      contacts: SelectedContact[];
+      headerMediaId?: string;
+    },
   ) {
     try {
       return await this.whatsappBroadcastService.previewFromContacts(accountId, body);

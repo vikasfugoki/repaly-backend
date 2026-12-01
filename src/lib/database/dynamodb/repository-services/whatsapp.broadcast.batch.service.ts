@@ -9,6 +9,7 @@ export interface WhatsappBroadcastBatch {
   language: string;
   has_variable: boolean;
   variable_name: string | null; // only for named variables, e.g. {{customer}}
+  header_media_id?: string | null; // Meta id of the photo, for templates with a photo header
   total: number;
   sent_count: number;
   failed_count: number;
