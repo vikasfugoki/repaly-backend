@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { InstagramUrlService } from './url.service';
 import axios from 'axios';
 import {
@@ -17,6 +17,21 @@ export class InstagramApiService {
     private readonly urlService: InstagramUrlService,
     private readonly environmentService: EnvironmentService,
   ) {}
+
+  /**
+   * Meta error code 190 means the access token is dead (expired, password
+   * changed, app removed) and only a reconnect fixes it. Throw a 401 with a
+   * stable code so the frontend can ask for that. Any other error is left to
+   * the caller.
+   */
+  private throwIfTokenInvalid(error: any): void {
+    if (error?.response?.data?.error?.code === 190) {
+      throw new UnauthorizedException({
+        code: 'IG_TOKEN_INVALID',
+        message: 'Instagram connection expired. Please reconnect Instagram.',
+      });
+    }
+  }
 
   async getShortLivedAccessToken(
     code: string,
@@ -113,6 +128,7 @@ export class InstagramApiService {
         });
       }
 
+      this.throwIfTokenInvalid(error);
       console.log('Failed to fetch media', (error as Error).message);
       throw new Error('Failed to fetch media');
     }
@@ -139,6 +155,7 @@ export class InstagramApiService {
     const response = await axios.get(url, { params });
     return response.data; // Returns { data: [...], paging: { next, previous } }
   } catch (error) {
+    this.throwIfTokenInvalid(error);
     console.log('Failed to fetch stories', (error as Error).message);
     throw new Error('Failed to fetch stories');
   }

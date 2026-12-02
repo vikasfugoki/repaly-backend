@@ -5,6 +5,7 @@ import { WhatsappBroadcastBatchRepositoryService } from '@database/dynamodb/repo
 import { WhatsappBroadcastRecipientRepositoryService } from '@database/dynamodb/repository-services/whatsapp.broadcast.recipient.service';
 import { EnvironmentService } from '../utils/environment/environment.service';
 import { WhatsappAccountService } from './whatsapp.service';
+import { getHeaderFormat } from './whatsapp-template-media';
 import {
   BroadcastRecipient,
   MAX_BROADCAST_NUMBERS,
@@ -29,11 +30,12 @@ interface BroadcastTemplate {
   bodyText: string;
   hasVariable: boolean;
   variableName: string | null;
+  headerMediaId: string | null; // Meta id of the photo to send, for templates with a photo header
 }
 
 /**
- * Checks that the worker can send this template. Only a text or no header, and
- * at most one variable in the body, are supported.
+ * Checks that the worker can send this template. Only a text, photo or no
+ * header, and at most one variable in the body, are supported.
  */
 export function readBroadcastTemplate(template: any) {
   const components: any[] = template?.components ?? [];
@@ -44,10 +46,10 @@ export function readBroadcastTemplate(template: any) {
     (c) => String(c?.type).toUpperCase() !== 'BODY',
   );
 
-  const header = others.find((c) => String(c?.type).toUpperCase() === 'HEADER');
-  if (header && String(header.format).toUpperCase() !== 'TEXT') {
+  const headerFormat = getHeaderFormat(template);
+  if (headerFormat && headerFormat !== 'TEXT' && headerFormat !== 'IMAGE') {
     throw badRequest(
-      `Templates with ${String(header.format).toLowerCase()} headers are not supported.`,
+      `Templates with ${headerFormat.toLowerCase()} headers are not supported.`,
     );
   }
   if (JSON.stringify(others).includes('{{')) {
@@ -70,6 +72,7 @@ export function readBroadcastTemplate(template: any) {
   const hasVariable = variables.length === 1;
   return {
     bodyText,
+    hasPhotoHeader: headerFormat === 'IMAGE',
     hasVariable,
     // {{1}} is positional. {{customer}} is named, and Meta needs that name when sending.
     variableName:
@@ -106,7 +109,12 @@ export class WhatsappBroadcastService {
   /** Checks the template and Excel, then saves a draft. Nothing is sent here. */
   async preview(
     accountId: string,
-    body: { templateName: string; language: string; fileBase64: string },
+    body: {
+      templateName: string;
+      language: string;
+      fileBase64: string;
+      headerMediaId?: string;
+    },
   ) {
     const template = await this.getBroadcastTemplate(accountId, body);
     const { valid, invalid } = await parseBroadcastExcel(
@@ -131,6 +139,7 @@ export class WhatsappBroadcastService {
       templateName: string;
       language: string;
       contacts: SelectedContact[];
+      headerMediaId?: string;
     },
   ) {
     const contacts = Array.isArray(body?.contacts) ? body.contacts : [];
@@ -172,7 +181,7 @@ export class WhatsappBroadcastService {
   /** Fetches the approved template and checks the worker can send it. */
   private async getBroadcastTemplate(
     accountId: string,
-    body: { templateName: string; language: string },
+    body: { templateName: string; language: string; headerMediaId?: string },
   ): Promise<BroadcastTemplate> {
     if (!body?.templateName || !body?.language) {
       throw badRequest('templateName and language are required.');
@@ -183,14 +192,32 @@ export class WhatsappBroadcastService {
       body.templateName,
       body.language,
     );
-    return { template, ...readBroadcastTemplate(template) };
+    const { hasPhotoHeader, ...read } = readBroadcastTemplate(template);
+    return {
+      template,
+      ...read,
+      headerMediaId: hasPhotoHeader
+        ? await this.checkHeaderPhoto(accountId, body.headerMediaId)
+        : null,
+    };
+  }
+
+  /**
+   * A photo header needs a photo on every send, so the seller must pick one.
+   * The dashboard uploads it first (`POST :accountId/media`) and sends its id.
+   */
+  private async checkHeaderPhoto(accountId: string, headerMediaId?: string) {
+    if (!headerMediaId) {
+      throw badRequest('This template has a photo. Choose the photo to send.');
+    }
+    return this.whatsappAccountService.checkPhotoMediaId(accountId, headerMediaId);
   }
 
   /** Saves the numbers and a `draft` batch for them. */
   private async saveDraft(
     accountId: string,
     body: { templateName: string; language: string },
-    { template, bodyText, hasVariable, variableName }: BroadcastTemplate,
+    { template, bodyText, hasVariable, variableName, headerMediaId }: BroadcastTemplate,
     valid: BroadcastRecipient[],
   ) {
     const batch_id = randomUUID();
@@ -211,6 +238,7 @@ export class WhatsappBroadcastService {
       language: body.language,
       has_variable: hasVariable,
       variable_name: variableName,
+      header_media_id: headerMediaId,
       total: valid.length,
       sent_count: 0,
       failed_count: 0,
@@ -262,6 +290,7 @@ export class WhatsappBroadcastService {
               language: batch.language,
               hasVariable: batch.has_variable,
               variableName: batch.variable_name,
+              headerMediaId: batch.header_media_id ?? null,
               recipients: chunk.map(({ number, name }) => ({ number, name })),
             }),
           }),
