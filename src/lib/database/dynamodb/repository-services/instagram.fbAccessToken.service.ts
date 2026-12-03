@@ -46,6 +46,50 @@ export class InstagramFbAccessTokenService {
         }
     }
 
+    /**
+     * Claim the next ads sync for this account. Returns the claim time, or null
+     * when a sync was already claimed within `minIntervalSeconds`. The conditional
+     * write means parallel requests can't all start the same sync.
+     */
+    async claimAdsSync(id: string, minIntervalSeconds: number): Promise<number | null> {
+        const now = Math.floor(Date.now() / 1000);
+        try {
+          await this.dynamoDbService.dynamoDBDocumentClient.send(
+            new UpdateCommand({
+              TableName: this.tableName,
+              Key: { id },
+              UpdateExpression: 'SET ads_synced_at = :now',
+              ConditionExpression:
+                'attribute_exists(id) AND (attribute_not_exists(ads_synced_at) OR ads_synced_at <= :cutoff)',
+              ExpressionAttributeValues: { ':now': now, ':cutoff': now - minIntervalSeconds },
+            }),
+          );
+          return now;
+        } catch (error) {
+          if (error?.name === 'ConditionalCheckFailedException') return null;
+          throw error;
+        }
+    }
+
+    /** Give up a claim after a failed sync so the next request can retry. */
+    async releaseAdsSync(id: string, claimedAt: number): Promise<void> {
+        try {
+          await this.dynamoDbService.dynamoDBDocumentClient.send(
+            new UpdateCommand({
+              TableName: this.tableName,
+              Key: { id },
+              UpdateExpression: 'REMOVE ads_synced_at',
+              ConditionExpression: 'ads_synced_at = :claimedAt',
+              ExpressionAttributeValues: { ':claimedAt': claimedAt },
+            }),
+          );
+        } catch (error) {
+          if (error?.name !== 'ConditionalCheckFailedException') {
+            console.error(`Failed to release ads sync claim for ${id}:`, error);
+          }
+        }
+    }
+
     async deleteAccount(id: string) {
         const params = new DeleteCommand({
           TableName: this.tableName,
