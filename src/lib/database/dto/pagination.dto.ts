@@ -14,6 +14,20 @@ export class PaginationQueryDto {
   limit?: number = 15;
 }
 
+/** No default limit: get-ads without a limit returns every ad. */
+export class AdsPaginationQueryDto {
+  @IsOptional()
+  @IsString()
+  cursor?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  @Type(() => Number)
+  limit?: number;
+}
+
 export interface PaginationMetadata {
   nextCursor?: string;
   hasMore: boolean;

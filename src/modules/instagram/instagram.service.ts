@@ -45,6 +45,7 @@ import { WhatsappTemplateRepositoryService } from '@database/dynamodb/repository
 import { v4 as uuidv4 } from 'uuid';
 import { TriggerTypes } from '../utils/enums';
 import { mapWithConcurrency } from '../utils/concurrency';
+import { AdsPaginationQueryDto } from '@database/dto/pagination.dto';
 import { connected } from 'process';
 
 const s3Client = new S3Client({ region: process.env.AWS_REGION });
@@ -1297,7 +1298,7 @@ export class InstagramAccountService {
     // Meta's media URLs expire. Ads that are no longer active aren't in the list
     // above, so re-read the stored ones whose URLs are missing or running out.
     const activeIds = new Set(activeAds.map((ad) => ad.ad_id));
-    const staleIds = (storedAds.Items ?? [])
+    const staleIds = storedAds.Items
       .filter((ad) => !activeIds.has(ad.id) && this.needsAdUrlRefresh(ad))
       .map((ad) => ad.id as string)
       .slice(0, 100);
@@ -1360,7 +1361,14 @@ export class InstagramAccountService {
     });
   }
 
-  async getAdsFromTable(accountId: string) {
+  /**
+   * The account's ads, newest first. With a `limit` it returns one page; send
+   * back `pagination.nextCursor` as `cursor` to get the next one.
+   */
+  async getAdsFromTable(
+    accountId: string,
+    { cursor, limit }: AdsPaginationQueryDto = {},
+  ) {
     try {
       const isAccountPresent =
         await this.instagramFbAccessTokenService.isIdPresent(accountId);
@@ -1368,32 +1376,50 @@ export class InstagramAccountService {
         return {
           is_facebook_added: isAccountPresent,
           ads: [],
+          pagination: { hasMore: false, count: 0, limit: limit ?? 0 },
         };
       }
 
       // Refresh from Meta if due. If that fails, still return the stored ads and
-      // tell the frontend when the user has to reconnect Facebook.
+      // tell the frontend when the user has to reconnect Facebook. Only the first
+      // page does this, so "load more" stays fast.
       let fbTokenInvalid = false;
-      try {
-        await this.updateAdsOnTable(accountId, {});
-      } catch (error) {
-        fbTokenInvalid = error instanceof UnauthorizedException;
+      if (!cursor) {
+        try {
+          await this.updateAdsOnTable(accountId, {});
+        } catch (error) {
+          fbTokenInvalid = error instanceof UnauthorizedException;
+        }
       }
 
-      // Fetch actual ads if the account is present
-      const ads = await this.instagramAdsService.getAdsByAccountId(accountId);
-      const items = ads?.Items || [];
+      const { Items } =
+        await this.instagramAdsService.getAdsByAccountId(accountId);
 
-      // Add is_automated to each ad item using isAutomatedPost
-      const adsWithAutomation = items.map((item) => ({
-        ...item,
-        is_automated: this.isAutomatedPost(item),
-      }));
+      // Meta's ad ids are numeric and grow over time. Continuing after the last
+      // id, not an offset, keeps pages right when a sync adds ads in between.
+      const newestFirst = (a: string, b: string) =>
+        b.length - a.length || (a === b ? 0 : b > a ? 1 : -1);
+      const remaining = Items.filter(
+        (ad) => !cursor || newestFirst(cursor, ad.id) < 0,
+      ).sort((a, b) => newestFirst(a.id, b.id));
+      const page = limit ? remaining.slice(0, limit) : remaining;
+      const hasMore = page.length < remaining.length;
 
       return {
         is_facebook_added: true,
         fbTokenInvalid,
-        ads: adsWithAutomation,
+        ads: page.map((ad) => ({
+          ...ad,
+          is_automated: this.isAutomatedPost(ad),
+        })),
+        pagination: {
+          nextCursor: hasMore
+            ? (page[page.length - 1].id as string)
+            : undefined,
+          hasMore,
+          count: page.length,
+          limit: limit ?? page.length,
+        },
       };
     } catch (error) {
       console.error(

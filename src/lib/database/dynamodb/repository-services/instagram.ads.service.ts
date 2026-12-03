@@ -16,14 +16,24 @@ export class InstagramAdsService{
         return this.dynamoDbService.dynamoDBDocumentClient.send(params);
       }
 
-    getAdsByAccountId(account_id: string) {
-    const params = new QueryCommand({
-        TableName: this.tableName,
-        IndexName: 'accountId-index',
-        KeyConditionExpression: 'accountId = :id',
-        ExpressionAttributeValues: { ':id': account_id },
-    });
-    return this.dynamoDbService.dynamoDBDocumentClient.send(params);
+    /** Every stored ad of the account; one query alone stops at 1 MB. */
+    async getAdsByAccountId(account_id: string) {
+        const Items: Record<string, any>[] = [];
+        let ExclusiveStartKey: Record<string, any> | undefined;
+        do {
+          const page = await this.dynamoDbService.dynamoDBDocumentClient.send(
+            new QueryCommand({
+              TableName: this.tableName,
+              IndexName: 'accountId-index',
+              KeyConditionExpression: 'accountId = :id',
+              ExpressionAttributeValues: { ':id': account_id },
+              ExclusiveStartKey,
+            }),
+          );
+          Items.push(...(page.Items ?? []));
+          ExclusiveStartKey = page.LastEvaluatedKey;
+        } while (ExclusiveStartKey);
+        return { Items };
     }
 
     async isAccountIdPresent(accountId: string): Promise<boolean> {
