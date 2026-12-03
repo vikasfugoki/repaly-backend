@@ -18,6 +18,7 @@ import {
   SelectedContact,
   WhatsappBroadcastService,
 } from './whatsapp-broadcast.service';
+import { WhatsappShopifyService } from './whatsapp-shopify.service';
 import { WhatsappOwnershipGuard } from '../auth/whatsapp-ownership.guard';
 import { WhatsappResourceType } from '../auth/whatsapp-resource-type.decorator';
 
@@ -33,6 +34,7 @@ export class WhatsappController {
   constructor(
     private readonly whatsappAccountService: WhatsappAccountService,
     private readonly whatsappBroadcastService: WhatsappBroadcastService,
+    private readonly whatsappShopifyService: WhatsappShopifyService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -127,6 +129,41 @@ export class WhatsappController {
       return await this.whatsappAccountService.saveAiReply(accountId, body);
     } catch (error) {
       throw this.toHttpException(error, 'Failed to save WhatsApp AI reply settings');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shopify store
+  // ---------------------------------------------------------------------------
+
+  /** Returns the Shopify URL to open. Shopify then comes back to `/shopify/callback`. */
+  @WhatsappResourceType('account')
+  @Post(':accountId/shopify/connect')
+  connectShopify(@Param('accountId') accountId: string, @Body() body: { shop: string }) {
+    try {
+      return this.whatsappShopifyService.getConnectUrl(accountId, body?.shop);
+    } catch (error) {
+      throw this.toHttpException(error, 'Failed to start Shopify connect');
+    }
+  }
+
+  @WhatsappResourceType('account')
+  @Get(':accountId/shopify/connection')
+  async getShopifyConnection(@Param('accountId') accountId: string) {
+    try {
+      return await this.whatsappShopifyService.getConnection(accountId);
+    } catch (error) {
+      throw this.toHttpException(error, 'Failed to get Shopify connection');
+    }
+  }
+
+  @WhatsappResourceType('account')
+  @Delete(':accountId/shopify/connection')
+  async disconnectShopify(@Param('accountId') accountId: string) {
+    try {
+      return await this.whatsappShopifyService.disconnect(accountId);
+    } catch (error) {
+      throw this.toHttpException(error, 'Failed to disconnect Shopify');
     }
   }
 

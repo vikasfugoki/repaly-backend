@@ -7,12 +7,15 @@ import { ShopifyAuthRequest } from '@database/dto/shopify.account.repository.dto
 import { InstagramOwnershipGuard } from '../auth/instagram-ownership.guard';
 import * as crypto from 'crypto';
 import { Request } from 'express';
+import { WhatsappShopifyService } from '../whatsapp/whatsapp-shopify.service';
+import { isWhatsappState } from '../whatsapp/whatsapp-shopify';
 
 @Controller('shopify')
 export class ShopifyAuthController {
     constructor(
     private readonly shopifyAuthService: ShopifyAuthService,
-    private readonly userDetailsService: UserRepositoryService
+    private readonly userDetailsService: UserRepositoryService,
+    private readonly whatsappShopifyService: WhatsappShopifyService,
   ) {}
 
 
@@ -46,8 +49,12 @@ async shopifyCallback(
   @Query('shop') shop: string,
   @Query('state') state: string,
   @Query('hmac') hmac: string,
+  @Query() query: Record<string, unknown>,
   @Res() res
 ) {
+  // WhatsApp connects come back here too. Everything below is Instagram only.
+  if (isWhatsappState(state)) return this.whatsappCallback(query, res);
+
   try {
     console.log("shopify parameters received: ", { code, shop, state, hmac });
     await this.shopifyAuthService.handleCallback({ code, shop, state, hmac });
@@ -56,6 +63,18 @@ async shopifyCallback(
     console.error(error);
     if (error instanceof HttpException) throw error;
     throw new HttpException('Error: Failed to complete Shopify OAuth.', HttpStatus.INTERNAL_SERVER_ERROR);
+  }
+}
+
+// The seller's browser is on this URL, so a failure also goes back to the dashboard.
+private async whatsappCallback(query: Record<string, unknown>, res) {
+  const dashboard = `${(process.env.FRONTEND_URL ?? '').replace(/\/+$/, '')}/dashboard`;
+  try {
+    await this.whatsappShopifyService.completeConnection(query);
+    return res.redirect(`${dashboard}?shopify=connected&platform=whatsapp`);
+  } catch (error) {
+    console.error('WhatsApp Shopify connect failed:', (error as Error).message);
+    return res.redirect(`${dashboard}?shopify=failed&platform=whatsapp`);
   }
 }
 
