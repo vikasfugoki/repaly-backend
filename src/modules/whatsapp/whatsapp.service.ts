@@ -6,6 +6,13 @@ import { GoogleUserRepositoryService } from '@database/dynamodb/repository-servi
 import { FacebookUserRepositoryService } from '@database/dynamodb/repository-services/facebook.user.service';
 import { buildPresetTemplate, listTemplatePresets } from './whatsapp-template-presets';
 import { listAiReplyFields, parseAiReply, toPublicAiReply } from './whatsapp-ai-reply';
+import {
+  TemplatePhoto,
+  checkPhotoHeaderAllowed,
+  parseTemplatePhoto,
+  readMediaId,
+  withPhotoHeader,
+} from './whatsapp-template-media';
 
 const GRAPH_VERSION = 'v23.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
@@ -546,12 +553,19 @@ export class WhatsappAccountService {
   async createTemplate(accountId: string, templateData: any) {
     const { accessToken, wabaId } = await this.requireConnection(accountId);
 
-    if (!templateData?.name || !templateData?.language || !templateData?.category) {
+    // `headerImage` is the photo from the dashboard; Meta gets it as an upload, not in this body.
+    const { headerImage, ...template } = templateData ?? {};
+
+    if (!template.name || !template.language || !template.category) {
       throw Object.assign(
         new Error('name, language and category are required to create a template.'),
         { code: 'BAD_REQUEST' },
       );
     }
+
+    const payload = headerImage
+      ? await this.addPhotoHeader(accessToken, template, headerImage)
+      : template;
 
     const res = await fetch(`${GRAPH_BASE}/${wabaId}/message_templates`, {
       method: 'POST',
@@ -559,7 +573,7 @@ export class WhatsappAccountService {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(templateData),
+      body: JSON.stringify(payload),
     });
     const result = await res.json();
 
@@ -571,6 +585,116 @@ export class WhatsappAccountService {
     }
 
     return { success: true, template: result };
+  }
+
+  /**
+   * Meta reviews a template photo only if it was uploaded with the Resumable
+   * Upload API, so upload it there and put the handle into an IMAGE header.
+   */
+  private async addPhotoHeader(accessToken: string, template: any, headerImage: unknown) {
+    checkPhotoHeaderAllowed(template); // before any upload
+    const photo = parseTemplatePhoto(headerImage);
+    const headerHandle = await this.uploadTemplateSample(accessToken, photo);
+    return withPhotoHeader(template, headerHandle);
+  }
+
+  /** Resumable Upload API: start a session on our app, upload the file, get its handle. */
+  private async uploadTemplateSample(accessToken: string, photo: TemplatePhoto) {
+    const appId = this.environmentService.getEnvVariable('FACEBOOK_CLIENT_ID');
+    const params = new URLSearchParams({
+      file_name: photo.fileName,
+      file_length: String(photo.bytes.length),
+      file_type: photo.mimeType,
+      access_token: accessToken,
+    });
+    const sessionRes = await fetch(`${GRAPH_BASE}/${appId}/uploads?${params}`, {
+      method: 'POST',
+    });
+    const session = await sessionRes.json();
+    if (!sessionRes.ok || !session?.id) {
+      throw Object.assign(
+        new Error(session?.error?.message || 'Failed to start the photo upload on WhatsApp'),
+        { code: 'META_API_ERROR', details: session?.error },
+      );
+    }
+
+    // The session id looks like `upload:<id>` and is used as the path as it is.
+    const uploadRes = await fetch(`${GRAPH_BASE}/${session.id}`, {
+      method: 'POST',
+      headers: { Authorization: `OAuth ${accessToken}`, file_offset: '0' },
+      body: photo.bytes,
+    });
+    const uploaded = await uploadRes.json();
+    if (!uploadRes.ok || !uploaded?.h) {
+      throw Object.assign(
+        new Error(uploaded?.error?.message || 'Failed to upload the template photo to WhatsApp'),
+        { code: 'META_API_ERROR', details: uploaded?.error },
+      );
+    }
+    return String(uploaded.h);
+  }
+
+  /**
+   * Uploads a photo to Meta and returns its media id, for a broadcast of a
+   * template with a photo header (Meta needs the photo on every send). The id
+   * stays valid for 30 days.
+   */
+  async uploadPhoto(accountId: string, input: unknown) {
+    const { accessToken } = await this.requireConnection(accountId);
+    const photo = parseTemplatePhoto(input);
+
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', photo.mimeType);
+    form.append('file', new Blob([photo.bytes], { type: photo.mimeType }), photo.fileName);
+
+    const res = await fetch(`${GRAPH_BASE}/${accountId}/media`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: form,
+    });
+    const result = await res.json();
+    if (!res.ok || !result?.id) {
+      throw Object.assign(
+        new Error(result?.error?.message || 'Failed to upload the photo to WhatsApp'),
+        { code: 'META_API_ERROR', details: result?.error },
+      );
+    }
+    return { success: true, mediaId: String(result.id) };
+  }
+
+  /**
+   * Checks with Meta that a media id is a photo uploaded on this number.
+   * `phone_number_id` makes Meta refuse media of any other number.
+   */
+  async checkPhotoMediaId(accountId: string, value: unknown) {
+    const { accessToken } = await this.requireConnection(accountId);
+    const mediaId = readMediaId(value);
+
+    const res = await fetch(
+      `${GRAPH_BASE}/${mediaId}?phone_number_id=${encodeURIComponent(accountId)}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const media = await res.json();
+    if (!res.ok) {
+      // Code 100: no such media on this number, e.g. it expired after 30 days.
+      if (media?.error?.code === 100) {
+        throw Object.assign(
+          new Error('The photo was not found on WhatsApp. Please choose it again.'),
+          { code: 'BAD_REQUEST' },
+        );
+      }
+      throw Object.assign(
+        new Error(media?.error?.message || 'Failed to check the photo on WhatsApp'),
+        { code: 'META_API_ERROR', details: media?.error },
+      );
+    }
+    if (!['image/jpeg', 'image/png'].includes(String(media?.mime_type).toLowerCase())) {
+      throw Object.assign(new Error('headerMediaId is not a JPG or PNG photo.'), {
+        code: 'BAD_REQUEST',
+      });
+    }
+    return mediaId;
   }
 
   getTemplatePresets() {
