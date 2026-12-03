@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import axios from 'axios';
+import { isIP } from 'net';
 import { FacebookAccessTokenResponse, FacebookUserInfoResponse } from '@lib/dto'; // You'll need to define these DTOs.
 import { FacebookUrlService } from './url.service'; // A service to manage Facebook URL related methods
 import { EnvironmentService } from '../environment/environment.service';
@@ -198,7 +199,7 @@ export class FacebookApiService {
 
       // thumbnail_url defaults to 64x64; ask for a size that is usable in the UI.
       private readonly AD_CREATIVE_FIELDS =
-        'creative.thumbnail_width(600).thumbnail_height(600){id,name,instagram_permalink_url,object_story_spec{video_data,link_data,photo_data,instagram_user_id},image_url,thumbnail_url,effective_instagram_media_id,effective_object_story_id}';
+        'creative.thumbnail_width(600).thumbnail_height(600){id,name,instagram_permalink_url,object_story_spec{video_data,link_data,photo_data,template_data,instagram_user_id},image_url,thumbnail_url,effective_instagram_media_id,effective_object_story_id}';
 
       // API Gateway gives up at 29s, so no single Meta call may hang the request.
       private readonly ADS_PAGE_TIMEOUT_MS = 9000;
@@ -249,10 +250,10 @@ export class FacebookApiService {
       }
 
       /** Read fields of a single Graph object; null if it can't be read. */
-      private async getAdNode(id: string, fields: string, accessToken: string): Promise<any> {
+      private async getAdNode(id: string, fields: string, accessToken: string, params = {}): Promise<any> {
         try {
           const response = await axios.get<any>(`https://graph.facebook.com/v23.0/${id}`, {
-            params: { fields, access_token: accessToken },
+            params: { ...params, fields, access_token: accessToken },
             timeout: this.ADS_NODE_TIMEOUT_MS,
           });
           return response.data;
@@ -294,6 +295,7 @@ export class FacebookApiService {
       /**
        * Fill in what the ads call itself doesn't return:
        * - media_url of a video ad: the playable video file
+       * - media_url and thumbnail_url of a catalog ad: a product it showed
        * - permalink: the Instagram post, or the Facebook post when Meta exposes
        *   no Instagram link for the ad
        */
@@ -307,17 +309,21 @@ export class FacebookApiService {
 
         return mapWithConcurrency(ads, 20, async (ad) => {
           const videoId = ad.object_story_spec?.video_data?.video_id;
-          const [video, post] = await Promise.all([
+          const [video, post, productImage] = await Promise.all([
             videoId ? lookup(videoId, 'source,picture') : null,
             !ad.instagram_permalink_url && ad.effective_instagram_media_id
               ? lookup(ad.effective_instagram_media_id, 'permalink')
+              : null,
+            ad.object_story_spec?.template_data
+              ? this.getCatalogAdImage(ad, accessToken)
               : null,
           ]);
           const instagramUrl = ad.instagram_permalink_url || post?.permalink || null;
 
           return {
             ...ad,
-            media_url: video?.source || video?.picture || ad.media_url,
+            media_url: video?.source || video?.picture || productImage || ad.media_url,
+            thumbnail_url: productImage || ad.thumbnail_url,
             instagram_permalink_url: instagramUrl,
             permalink:
               instagramUrl ||
@@ -326,6 +332,57 @@ export class FacebookApiService {
                 : null),
           };
         });
+      }
+
+      /**
+       * A catalog ad has no picture of its own: Meta shows each viewer products
+       * from the catalog and returns a generic placeholder as the thumbnail. Use
+       * the picture of the product the ad showed most. Reading the catalog needs
+       * the catalog_management permission, so the picture comes from the Shopify
+       * store the ad links to. Null if the store isn't Shopify or has no match.
+       */
+      private async getCatalogAdImage(ad: any, accessToken: string): Promise<string | null> {
+        try {
+          // The link is whatever the advertiser typed, so only ever call a public
+          // host name, and always over https (ads often link to http://).
+          const { hostname } = new URL(ad.object_story_spec.template_data.link);
+          if (!hostname.includes('.') || isIP(hostname)) return null;
+
+          const insights = await this.getAdNode(`${ad.ad_id}/insights`, 'impressions', accessToken, {
+            breakdowns: 'product_id',
+            date_preset: 'maximum',
+            sort: 'impressions_descending',
+            limit: 3,
+          });
+
+          for (const row of insights?.data ?? []) {
+            // product_id looks like "63384296423505, Air Purifier for Split AC"
+            const name = row.product_id.slice(row.product_id.indexOf(',') + 1).trim().toLowerCase();
+            const response = await axios.get<any>(`https://${hostname}/search/suggest.json`, {
+              params: { q: name, 'resources[type]': 'product', 'resources[limit]': 10 },
+              timeout: 3000,
+              maxContentLength: 1024 * 1024,
+              maxRedirects: 2,
+              beforeRedirect: (options) => {
+                if (options.protocol !== 'https:') throw new Error('Store redirected to a non-https url');
+              },
+            });
+            const products: any[] = response.data?.resources?.results?.products ?? [];
+            // The catalog may add the variant to the name: "Title - Large"
+            const product =
+              products.find((p) => p.title.trim().toLowerCase() === name) ??
+              products.find((p) => name.startsWith(`${p.title.trim().toLowerCase()} - `));
+            if (product?.image) {
+              const image = new URL(product.image);
+              image.searchParams.set('width', '600');
+              return image.toString();
+            }
+          }
+          return null;
+        } catch (error) {
+          console.warn(`No product image for catalog ad ${ad.ad_id}:`, error.message);
+          return null;
+        }
       }
 
     async getAccessToken(code: string): Promise<{ access_token: string }> {
