@@ -7,6 +7,7 @@ import {
 import {
   Injectable,
   BadRequestException,
+  InternalServerErrorException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { InstagramApiService } from '../utils/instagram/api.service';
@@ -43,6 +44,8 @@ import { WhatsappConnectionsRepositoryService } from '@database/dynamodb/reposit
 import { WhatsappTemplateRepositoryService } from '@database/dynamodb/repository-services/whatsapp.template.service';
 import { v4 as uuidv4 } from 'uuid';
 import { TriggerTypes } from '../utils/enums';
+import { mapWithConcurrency } from '../utils/concurrency';
+import { AdsPaginationQueryDto } from '@database/dto/pagination.dto';
 import { connected } from 'process';
 
 const s3Client = new S3Client({ region: process.env.AWS_REGION });
@@ -1160,6 +1163,14 @@ export class InstagramAccountService {
     }
   }
 
+  // Ads are pulled from Meta at most this often; in between, our table is served.
+  private readonly ADS_SYNC_INTERVAL_SECONDS = 15 * 60;
+
+  /**
+   * Bring the stored ads up to date with Meta. With a `code` it (re)connects
+   * Facebook and always syncs; without one it returns right away if a sync ran
+   * within ADS_SYNC_INTERVAL_SECONDS.
+   */
   async updateAdsOnTable(accountId: string, input: Record<string, any>) {
     try {
       const isAccountIdPresent =
@@ -1196,16 +1207,7 @@ export class InstagramAccountService {
         accessToken = token.access_token;
       }
 
-      let adsProcessed: number = 0;
-
-      // 2. Get ad accounts
-      const adsList = await this.facebookApiService.getAdAccounts(accessToken);
-      const enrichedAdsList = adsList.map((ad) => ({
-        ...ad,
-        account_id: accountId,
-      }));
-
-      // 3. Get pro_user_id for validation
+      // 2. Get pro_user_id, used to pick this Instagram account's ads
       const account =
         await this.instagramAccountRepositoryService.getAccount(accountId);
       const proUserId = account?.pro_user_id;
@@ -1218,85 +1220,155 @@ export class InstagramAccountService {
         };
       }
 
-      console.log('enrichedAdsList:', enrichedAdsList);
-
-      // 4. Iterate over all ads and fetch creative + insight
-      for (const ad of enrichedAdsList) {
-        const adsWithData =
-          await this.facebookApiService.getAdsWithCreativesAndInsights(
-            ad.id,
-            accessToken,
-          );
-
-        for (const adData of adsWithData) {
-          const igUserId = adData?.object_story_spec?.instagram_user_id;
-
-          console.log('igUserId:', igUserId);
-          console.log('proUserId:', proUserId);
-          console.log('adData:', adData);
-
-          // Validate: Facebook ad must be linked to the same IG user
-          // if (igUserId && igUserId !== proUserId) {
-          //   throw new BadRequestException("Facebook account is not connected to this Instagram user.");
-          // }
-          if (igUserId && igUserId !== proUserId) {
-            console.warn(
-              `Skipping ad ${adData.ad_id} - Instagram user mismatch (${igUserId} ≠ ${proUserId})`,
-            );
-            continue; // Skip this ad and continue with the next one
-          }
-
-          // Combine all data into one object
-          const adDetail = {
-            ...adData,
-            id: adData.ad_id,
-            accountId: ad.account_id,
-            adId: adData.ad_id,
-            insights: adData.insights || {},
-          };
-
-          // Analytics record for Instagram Analytics table
-          const adAnalytics = {
-            id: adData.ad_id,
-            adId: adData.ad_id,
-            accountId: ad.account_id,
-            creativeId: adData.creative_id,
-            effective_instagram_media_id: adData.effective_instagram_media_id,
-          };
-
-          console.log('ad with insights:', adDetail);
-
-          // Save into DynamoDB (single table)
-          if (adData?.effective_instagram_media_id) {
-            await this.instagramAdsService.updateAdsDetails(adDetail);
-            await this.instagramAdAnalyticsRepositoryService.updateAdAnalytics(
-              adAnalytics,
-            );
-          }
-
-          adsProcessed++;
-        }
+      // 3. Skip if a sync ran recently. Connecting stores a fresh token row
+      // without ads_synced_at, so a (re)connect always gets past this.
+      const claimedAt = await this.instagramFbAccessTokenService.claimAdsSync(
+        accountId,
+        this.ADS_SYNC_INTERVAL_SECONDS,
+      );
+      if (!claimedAt) {
+        return { success: true, message: 'Ads are already up to date' };
       }
 
-      // Token row is already stored above (on connect/reconnect) with its
-      // expires_at; re-putting only {id, access_token} here would wipe it.
-      if (adsProcessed > 0) {
-        console.log('Ads, creatives, and insights inserted successfully!');
-        return { success: true, message: 'Ads inserted successfully!' };
+      // 4. Sync
+      try {
+        const adsSaved = await this.syncAds(accountId, proUserId, accessToken);
+        return {
+          success: true,
+          message:
+            adsSaved > 0
+              ? 'Ads inserted successfully!'
+              : 'No instagram Ads available in this account!!!',
+        };
+      } catch (error) {
+        await this.instagramFbAccessTokenService.releaseAdsSync(
+          accountId,
+          claimedAt,
+        );
+        throw error;
       }
-
-      console.log('accountID and facebook access_token being stores!!!');
-      return {
-        success: true,
-        message: 'No instagram Ads available in this account!!!',
-      };
     } catch (error) {
       console.error(`Failed to update ad-details for ${accountId}:`, error);
       throw error;
     }
   }
 
-  async getAdsFromTable(accountId: string) {
+  /** Pull this Instagram account's ads from Meta into our tables. */
+  private async syncAds(
+    accountId: string,
+    proUserId: string,
+    accessToken: string,
+  ): Promise<number> {
+    const [adAccounts, storedAds] = await Promise.all([
+      this.facebookApiService.getAdAccounts(accessToken),
+      this.instagramAdsService.getAdsByAccountId(accountId),
+    ]);
+
+    // One login can see dozens of ad accounts, so read them in parallel. One
+    // unreadable ad account must not block the others; a dead token must.
+    let failedAccounts = 0;
+    const adsPerAccount = await mapWithConcurrency(
+      adAccounts,
+      20,
+      async (adAccount) => {
+        try {
+          return await this.facebookApiService.getAdsWithCreativesAndInsights(
+            adAccount.id,
+            accessToken,
+          );
+        } catch (error) {
+          if (error instanceof UnauthorizedException) throw error;
+          failedAccounts++;
+          return [];
+        }
+      },
+    );
+    if (adAccounts.length > 0 && failedAccounts === adAccounts.length) {
+      throw new InternalServerErrorException('Failed to retrieve Facebook ads');
+    }
+
+    // Keep only ads that run on this Instagram account
+    const activeAds = adsPerAccount.flat().filter((ad) => {
+      const igUserId = ad.object_story_spec?.instagram_user_id;
+      return (
+        ad.effective_instagram_media_id && (!igUserId || igUserId === proUserId)
+      );
+    });
+
+    // Meta's media URLs expire. Ads that are no longer active aren't in the list
+    // above, so re-read the stored ones whose URLs are missing or running out.
+    const activeIds = new Set(activeAds.map((ad) => ad.ad_id));
+    const staleIds = storedAds.Items
+      .filter((ad) => !activeIds.has(ad.id) && this.needsAdUrlRefresh(ad))
+      .map((ad) => ad.id as string)
+      .slice(0, 100);
+    const staleAds = await this.facebookApiService.getAdsByIds(
+      staleIds,
+      accessToken,
+    );
+
+    const ads = await this.facebookApiService.attachAdUrls(
+      [...activeAds, ...staleAds.filter((ad) => ad.media_url)],
+      accessToken,
+    );
+
+    // A value Meta didn't return this time must not wipe the stored one.
+    const withoutNulls = (record: Record<string, any>) =>
+      Object.fromEntries(Object.entries(record).filter(([, v]) => v !== null));
+
+    await mapWithConcurrency(ads, 20, async (ad) => {
+      if (!activeIds.has(ad.ad_id)) {
+        await this.instagramAdsService.updateAdsDetails(
+          withoutNulls({
+            id: ad.ad_id,
+            media_url: ad.media_url,
+            thumbnail_url: ad.thumbnail_url,
+            instagram_permalink_url: ad.instagram_permalink_url,
+            permalink: ad.permalink,
+          }),
+        );
+        return;
+      }
+
+      await Promise.all([
+        this.instagramAdsService.updateAdsDetails(
+          withoutNulls({ ...ad, id: ad.ad_id, adId: ad.ad_id, accountId }),
+        ),
+        this.instagramAdAnalyticsRepositoryService.updateAdAnalytics({
+          id: ad.ad_id,
+          adId: ad.ad_id,
+          accountId,
+          creativeId: ad.creative_id,
+          effective_instagram_media_id: ad.effective_instagram_media_id,
+        }),
+      ]);
+    });
+
+    console.log(
+      `Ads sync for ${accountId}: ${adAccounts.length} ad accounts (${failedAccounts} failed), ${activeAds.length} active ads, ${staleAds.length} refreshed`,
+    );
+    return activeAds.length;
+  }
+
+  /** True if a stored ad lacks a URL or its media URL expires within a day. */
+  private needsAdUrlRefresh(ad: Record<string, any>): boolean {
+    if (!ad.media_url || !ad.thumbnail_url || !ad.permalink) return true;
+    const inOneDay = Date.now() / 1000 + 24 * 60 * 60;
+    return [ad.media_url, ad.thumbnail_url].some((url) => {
+      // Meta CDN URLs carry their expiry as a hex unix timestamp in `oe`.
+      const expiry = /[?&]oe=([0-9a-f]+)/i.exec(url)?.[1];
+      return expiry ? parseInt(expiry, 16) < inOneDay : false;
+    });
+  }
+
+  /**
+   * The account's ads, newest first. With a `limit` it returns one page; send
+   * back `pagination.nextCursor` as `cursor` to get the next one.
+   */
+  async getAdsFromTable(
+    accountId: string,
+    { cursor, limit }: AdsPaginationQueryDto = {},
+  ) {
     try {
       const isAccountPresent =
         await this.instagramFbAccessTokenService.isIdPresent(accountId);
@@ -1304,22 +1376,50 @@ export class InstagramAccountService {
         return {
           is_facebook_added: isAccountPresent,
           ads: [],
+          pagination: { hasMore: false, count: 0, limit: limit ?? 0 },
         };
       }
 
-      // Fetch actual ads if the account is present
-      const ads = await this.instagramAdsService.getAdsByAccountId(accountId);
-      const items = ads?.Items || [];
+      // Refresh from Meta if due. If that fails, still return the stored ads and
+      // tell the frontend when the user has to reconnect Facebook. Only the first
+      // page does this, so "load more" stays fast.
+      let fbTokenInvalid = false;
+      if (!cursor) {
+        try {
+          await this.updateAdsOnTable(accountId, {});
+        } catch (error) {
+          fbTokenInvalid = error instanceof UnauthorizedException;
+        }
+      }
 
-      // Add is_automated to each ad item using isAutomatedPost
-      const adsWithAutomation = items.map((item) => ({
-        ...item,
-        is_automated: this.isAutomatedPost(item),
-      }));
+      const { Items } =
+        await this.instagramAdsService.getAdsByAccountId(accountId);
+
+      // Meta's ad ids are numeric and grow over time. Continuing after the last
+      // id, not an offset, keeps pages right when a sync adds ads in between.
+      const newestFirst = (a: string, b: string) =>
+        b.length - a.length || (a === b ? 0 : b > a ? 1 : -1);
+      const remaining = Items.filter(
+        (ad) => !cursor || newestFirst(cursor, ad.id) < 0,
+      ).sort((a, b) => newestFirst(a.id, b.id));
+      const page = limit ? remaining.slice(0, limit) : remaining;
+      const hasMore = page.length < remaining.length;
 
       return {
         is_facebook_added: true,
-        ads: adsWithAutomation,
+        fbTokenInvalid,
+        ads: page.map((ad) => ({
+          ...ad,
+          is_automated: this.isAutomatedPost(ad),
+        })),
+        pagination: {
+          nextCursor: hasMore
+            ? (page[page.length - 1].id as string)
+            : undefined,
+          hasMore,
+          count: page.length,
+          limit: limit ?? page.length,
+        },
       };
     } catch (error) {
       console.error(
@@ -2435,7 +2535,7 @@ export class InstagramAccountService {
           const adId = ad.id;
           const media_url = ad.media_url;
           const thumbnail_url = ad.thumbnail_url;
-          const permalink = ad.instagram_permalink_url;
+          const permalink = ad.permalink ?? ad.instagram_permalink_url;
           const media_type = ad.media_type;
           const analytics =
             await this.instagramAdAnalyticsRepositoryService.getAdAnalytics(

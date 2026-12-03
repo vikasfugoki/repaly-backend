@@ -18,7 +18,11 @@ import { InstagramOwnershipGuard } from '../auth/instagram-ownership.guard';
 import { AuthService } from '../auth/auth.service';
 import { InstagramResourceType } from '../auth/instagram-resource-type.decorator';
 import { InstagramSection } from '../auth/instagram-section.decorator';
-import { PaginatedResponse, PaginationQueryDto } from '@database/dto/pagination.dto';
+import {
+  AdsPaginationQueryDto,
+  PaginatedResponse,
+  PaginationQueryDto,
+} from '@database/dto/pagination.dto';
 import { InstagramMediaPaginationService } from './instagram-media-pagination.service';
 import { InstagramStoryPaginationService } from './instagram-story-pagination.service';
 import { InstagramCommentAnalyticsService } from './instagram-comment-analytics.service';
@@ -471,9 +475,15 @@ export class InstagramAccountController {
   @InstagramResourceType('account')
   @InstagramSection('ads')
   @Get(':accountId/get-ads')
-  async getAds(@Param('accountId') accountId: string) {
+  async getAds(
+    @Param('accountId') accountId: string,
+    @Query() paginationDto: AdsPaginationQueryDto,
+  ) {
     try {
-      return await this.instagramAccountService.getAdsFromTable(accountId);
+      return await this.instagramAccountService.getAdsFromTable(
+        accountId,
+        paginationDto,
+      );
     } catch (error) {
       console.log('Failed to get the ads from the account: ', accountId);
       throw new Error(
