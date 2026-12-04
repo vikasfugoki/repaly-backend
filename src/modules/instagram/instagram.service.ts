@@ -370,6 +370,22 @@ export class InstagramAccountService {
     return false;
   }
 
+  /** An ad is automated by its AI settings or by keyword + DM automation. */
+  private isAutomatedAd(ad: any): boolean {
+    if (this.isAutomatedPost(ad)) return true;
+
+    // Keyword + DM needs both a trigger and a DM to send
+    const { tags, reply_to_all, dm_payload } = ad?.keyword_value_pair ?? {};
+    const hasTrigger =
+      reply_to_all === true || (Array.isArray(tags) && tags.length > 0);
+    const hasDm =
+      !!dm_payload &&
+      typeof dm_payload === 'object' &&
+      Object.keys(dm_payload).length > 0;
+
+    return hasTrigger && hasDm;
+  }
+
   async getInstagramMediaFromTable(accountId: string) {
     try {
       console.log(accountId);
@@ -1410,7 +1426,7 @@ export class InstagramAccountService {
         fbTokenInvalid,
         ads: page.map((ad) => ({
           ...ad,
-          is_automated: this.isAutomatedPost(ad),
+          is_automated: this.isAutomatedAd(ad),
         })),
         pagination: {
           nextCursor: hasMore
@@ -1451,9 +1467,12 @@ export class InstagramAccountService {
   async getAdDetails(adId: string) {
     try {
       const ad_detail = await this.instagramAdsService.getAds(adId); // <--- await here
+      const is_automated = this.isAutomatedAd(ad_detail.Item);
       return {
         ...ad_detail,
-        is_automated: this.isAutomatedPost(ad_detail),
+        // The frontend reads the ad, including is_automated, from Item
+        Item: ad_detail.Item && { ...ad_detail.Item, is_automated },
+        is_automated,
       };
     } catch (error) {
       console.error(`Failed to get details for ad: ${adId}`, error);
