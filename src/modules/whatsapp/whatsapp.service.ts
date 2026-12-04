@@ -2,6 +2,7 @@ import { Injectable, HttpException, HttpStatus } from '@nestjs/common';
 import { EnvironmentService } from '../utils/environment/environment.service';
 import { WhatsappBusinessAccountRepositoryService } from '@database/dynamodb/repository-services/whatsapp.business.account.service';
 import { WhatsappContactRepositoryService } from '@database/dynamodb/repository-services/whatsapp.contact.service';
+import { WhatsappShopifyConnectionRepositoryService } from '@database/dynamodb/repository-services/whatsapp.shopify.connection.service';
 import { GoogleUserRepositoryService } from '@database/dynamodb/repository-services/google.user.service';
 import { FacebookUserRepositoryService } from '@database/dynamodb/repository-services/facebook.user.service';
 import { buildPresetTemplate, listTemplatePresets } from './whatsapp-template-presets';
@@ -70,6 +71,7 @@ export class WhatsappAccountService {
   constructor(
     private readonly whatsappBusinessAccountRepositoryService: WhatsappBusinessAccountRepositoryService,
     private readonly whatsappContactRepositoryService: WhatsappContactRepositoryService,
+    private readonly whatsappShopifyConnectionRepositoryService: WhatsappShopifyConnectionRepositoryService,
     private readonly googleUserRepository: GoogleUserRepositoryService,
     private readonly facebookUserRepository: FacebookUserRepositoryService,
     private readonly environmentService: EnvironmentService,
@@ -336,6 +338,13 @@ export class WhatsappAccountService {
     }
 
     await this.whatsappBusinessAccountRepositoryService.deleteAccount(accountId);
+
+    // Don't keep the store's token for a number that is no longer connected.
+    try {
+      await this.whatsappShopifyConnectionRepositoryService.deleteConnection(accountId);
+    } catch (e) {
+      console.error('Failed to delete the Shopify connection (non-fatal):', e);
+    }
 
     console.log('WhatsApp disconnected for account:', accountId);
     return { success: true, connected: false, message: 'WhatsApp disconnected successfully' };
