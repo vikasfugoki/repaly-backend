@@ -59,6 +59,8 @@ import { WhatsappAuthService } from './modules/whatsapp/whatsapp-auth.service';
 import { WhatsappTemplateRepositoryService } from '@database/dynamodb/repository-services/whatsapp.template.service';
 import { WhatsappBusinessAccountRepositoryService } from '@database/dynamodb/repository-services/whatsapp.business.account.service';
 import { WhatsappContactRepositoryService } from '@database/dynamodb/repository-services/whatsapp.contact.service';
+import { WhatsappShopifyConnectionRepositoryService } from '@database/dynamodb/repository-services/whatsapp.shopify.connection.service';
+import { WhatsappShopifyService } from './modules/whatsapp/whatsapp-shopify.service';
 import { WhatsappController } from './modules/whatsapp/whatsapp.controller';
 import { WhatsappAccountService } from './modules/whatsapp/whatsapp.service';
 import { WhatsappBroadcastBatchRepositoryService } from '@database/dynamodb/repository-services/whatsapp.broadcast.batch.service';
@@ -150,6 +152,8 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     WhatsappTemplateRepositoryService,
     WhatsappBusinessAccountRepositoryService,
     WhatsappContactRepositoryService,
+    WhatsappShopifyConnectionRepositoryService,
+    WhatsappShopifyService,
     WhatsappAccountService,
     WhatsappBroadcastBatchRepositoryService,
     WhatsappBroadcastRecipientRepositoryService,
