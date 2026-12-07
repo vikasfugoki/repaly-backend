@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { InstagramApiService } from '../utils/instagram/api.service';
 import { InstagramAccountRepositoryService } from '@database/dynamodb/repository-services/instagram.account.service';
+import { DmSearchQueryDto } from '@database/dto/dm-search.dto';
 import { InstagramAccountLinkingRepositoryService } from '@database/dynamodb/repository-services/instagram.account.linking.service';
 import { InstagramMediaRepositoryService } from '@database/dynamodb/repository-services/instagram.media.service';
 import {
@@ -1938,6 +1939,62 @@ export class InstagramAccountService {
       console.error(`Failed to get DM conversations for ${accountId}:`, error);
       throw new Error('Unable to retrieve DM conversations');
     }
+  }
+
+  async searchDMConversations(accountId: string, query: DmSearchQueryDto) {
+    const prefix = query.username.trim().replace(/^@+/, '').toLowerCase();
+    if (!prefix) {
+      return { items: [], nextCursor: null };
+    }
+
+    const account =
+      await this.instagramAccountRepositoryService.getAccount(accountId);
+    const businessUserId = account?.pro_user_id;
+    if (!businessUserId) {
+      throw new BadRequestException(
+        `Instagram business user id not found for account ${accountId}`,
+      );
+    }
+
+    const startKey = query.cursor
+      ? this.decodeDmSearchCursor(query.cursor, businessUserId)
+      : undefined;
+
+    const { items, lastEvaluatedKey } =
+      await this.instagramDmMessageDetailsService.searchByUsername(
+        businessUserId,
+        prefix,
+        query.limit ?? 20,
+        startKey,
+      );
+
+    return {
+      items,
+      nextCursor: lastEvaluatedKey
+        ? Buffer.from(JSON.stringify(lastEvaluatedKey)).toString('base64url')
+        : null,
+    };
+  }
+
+  private decodeDmSearchCursor(cursor: string, businessUserId: string) {
+    let key: unknown;
+    try {
+      key = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf-8'));
+    } catch {
+      throw new BadRequestException('Invalid cursor');
+    }
+
+    const isValid =
+      !!key &&
+      typeof key === 'object' &&
+      typeof (key as Record<string, unknown>).id === 'string' &&
+      typeof (key as Record<string, unknown>).follower_username === 'string' &&
+      (key as Record<string, unknown>).business_user_id === businessUserId;
+
+    if (!isValid) {
+      throw new BadRequestException('Invalid cursor');
+    }
+    return key as Record<string, string>;
   }
 
   async getDMConversationDetails(account_id: string, conversationId: string) {

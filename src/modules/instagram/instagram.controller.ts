@@ -30,6 +30,7 @@ import {
   CommentAnalyticsQueryDto,
   CommentsListQueryDto,
 } from '@database/dto/comment-analytics.dto';
+import { DmSearchQueryDto } from '@database/dto/dm-search.dto';
 
 @ApiTags('Instagram Account')
 @Controller('instagram')
@@ -670,6 +671,15 @@ export class InstagramAccountController {
       );
       throw new Error(`Failed to get DM conversations for ${accountId}`);
     }
+  }
+
+  @InstagramResourceType('account')
+  @Get(':accountId/dm/search')
+  searchDMConversations(
+    @Param('accountId') accountId: string,
+    @Query() query: DmSearchQueryDto,
+  ) {
+    return this.instagramAccountService.searchDMConversations(accountId, query);
   }
 
   @InstagramResourceType('account')
