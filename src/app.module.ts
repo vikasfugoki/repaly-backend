@@ -42,6 +42,8 @@ import { InstagramNodeFlowAnalyticsService } from '@database/dynamodb/repository
 import { JwtModule } from '@nestjs/jwt';
 import { FacebookUserRepositoryService } from '@database/dynamodb/repository-services/facebook.user.service';
 import { InstagramDmMessageDetailsService } from '@database/dynamodb/repository-services/instagram.dmMessageDetails.service';
+import { InstagramDmAgentsRepositoryService } from '@database/dynamodb/repository-services/instagram.dmAgents.service';
+import { InstagramDmAssignmentService } from './modules/instagram/instagram-dm-assignment.service';
 import { InstagramDmMessagesService } from '@database/dynamodb/repository-services/instagram.dmMessages.service';
 import { InstagramQuickReplyRepositoryService } from '@database/dynamodb/repository-services/instagram.qucikReply.service';
 import { InstagramFlowstateRepositoryService } from '@database/dynamodb/repository-services/instagram.flowstate.service';
@@ -162,6 +164,8 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     FacebookAccountLinkingRepositoryService,
     InstagramCommentAnalyticsRepositoryService,
     InstagramCommentAnalyticsService,
+    InstagramDmAgentsRepositoryService,
+    InstagramDmAssignmentService,
   ],
   exports: [DynamoDBService],
 })

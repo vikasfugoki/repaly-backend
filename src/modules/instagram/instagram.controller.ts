@@ -31,6 +31,13 @@ import {
   CommentsListQueryDto,
 } from '@database/dto/comment-analytics.dto';
 import { DmSearchQueryDto } from '@database/dto/dm-search.dto';
+import {
+  AssignDmConversationDto,
+  DeleteDmAgentQueryDto,
+  DmAgentNameDto,
+  SetDmAutoAssignDto,
+} from '@database/dto/dm-agents.dto';
+import { InstagramDmAssignmentService } from './instagram-dm-assignment.service';
 
 @ApiTags('Instagram Account')
 @Controller('instagram')
@@ -42,6 +49,7 @@ export class InstagramAccountController {
     private readonly instagramStoryPaginationService: InstagramStoryPaginationService,
     private readonly instagramCommentAnalyticsService: InstagramCommentAnalyticsService,
     private readonly authService: AuthService,
+    private readonly dmAssignmentService: InstagramDmAssignmentService,
   ) {}
 
   @InstagramResourceType('account')
@@ -702,6 +710,62 @@ export class InstagramAccountController {
         `Failed to get DM conversation details for ${conversationId} in account ${accountId}`,
       );
     }
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  /////////////////////////////////// DM AGENT ASSIGNMENT ///////////////////////////////////////////////
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  // Human agents of the account, with how many chats each holds, and the auto-assign switch.
+  @InstagramResourceType('account')
+  @Get(':accountId/dm/agents')
+  getDmAgents(@Param('accountId') accountId: string) {
+    return this.dmAssignmentService.getAgents(accountId);
+  }
+
+  @InstagramResourceType('account')
+  @Post(':accountId/dm/agents')
+  addDmAgent(@Param('accountId') accountId: string, @Body() body: DmAgentNameDto) {
+    return this.dmAssignmentService.addAgent(accountId, body.name);
+  }
+
+  @InstagramResourceType('account')
+  @Patch(':accountId/dm/agents/:agentId')
+  renameDmAgent(
+    @Param('accountId') accountId: string,
+    @Param('agentId') agentId: string,
+    @Body() body: DmAgentNameDto,
+  ) {
+    return this.dmAssignmentService.renameAgent(accountId, agentId, body.name);
+  }
+
+  // transfer_to: another agent's id, or "unassigned".
+  @InstagramResourceType('account')
+  @Delete(':accountId/dm/agents/:agentId')
+  deleteDmAgent(
+    @Param('accountId') accountId: string,
+    @Param('agentId') agentId: string,
+    @Query() query: DeleteDmAgentQueryDto,
+  ) {
+    return this.dmAssignmentService.deleteAgent(accountId, agentId, query.transfer_to);
+  }
+
+  // Round-robin assignment of new chats on/off.
+  @InstagramResourceType('account')
+  @Put(':accountId/dm/auto-assign')
+  setDmAutoAssign(@Param('accountId') accountId: string, @Body() body: SetDmAutoAssignDto) {
+    return this.dmAssignmentService.setAutoAssign(accountId, body.enabled);
+  }
+
+  // agent_id: null leaves the chat unassigned.
+  @InstagramResourceType('account')
+  @Put(':accountId/dm/conversations/:conversationId/assign')
+  assignDmConversation(
+    @Param('accountId') accountId: string,
+    @Param('conversationId') conversationId: string,
+    @Body() body: AssignDmConversationDto,
+  ) {
+    return this.dmAssignmentService.assignConversation(accountId, conversationId, body.agent_id);
   }
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
