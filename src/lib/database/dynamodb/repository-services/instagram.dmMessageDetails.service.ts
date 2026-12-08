@@ -1,4 +1,5 @@
 import { GetCommand, QueryCommand, PutCommand, BatchWriteCommand, BatchGetCommand, UpdateCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import { Injectable } from '@nestjs/common';
 import { DynamoDBService } from '../dynamodb.service';
 
@@ -144,5 +145,116 @@ export class InstagramDmMessageDetailsService {
 
         const result = await this.dynamoDbService.dynamoDBDocumentClient.send(params);
         return result.Item ?? null;
+    }
+
+    /**
+     * Assigns the conversation to `agent`, or unassigns it when `agent` is null.
+     * With `onlyIfAssignedTo`, the write happens only while the conversation is
+     * still assigned to that agent (used when moving an agent's chats), and
+     * returns false instead of throwing when it no longer is.
+     */
+    async setAssignee(
+        conversationId: string,
+        agent: { id: string; name: string } | null,
+        onlyIfAssignedTo?: string,
+    ): Promise<boolean> {
+        const now = new Date().toISOString();
+        const values: Record<string, any> = {};
+        let condition = 'attribute_exists(id)';
+        if (onlyIfAssignedTo) {
+            condition += ' AND assigned_to = :expected';
+            values[':expected'] = onlyIfAssignedTo;
+        }
+
+        const update = agent
+            ? 'SET assigned_to = :agentId, assigned_to_name = :agentName, assigned_at = :now, assignment_source = :source'
+            : 'REMOVE assigned_to, assigned_to_name, assigned_at, assignment_source';
+        if (agent) {
+            Object.assign(values, {
+                ':agentId': agent.id,
+                ':agentName': agent.name,
+                ':now': now,
+                ':source': 'manual',
+            });
+        }
+
+        try {
+            await this.dynamoDbService.dynamoDBDocumentClient.send(
+                new UpdateCommand({
+                    TableName: this.tableName,
+                    Key: { id: conversationId },
+                    UpdateExpression: update,
+                    ConditionExpression: condition,
+                    ExpressionAttributeValues: Object.keys(values).length ? values : undefined,
+                }),
+            );
+            return true;
+        } catch (error) {
+            if (error instanceof ConditionalCheckFailedException) {
+                return false;
+            }
+            throw error;
+        }
+    }
+
+    /** Keeps the denormalised name in step after an agent is renamed. */
+    async renameAssignee(conversationId: string, agentId: string, name: string): Promise<void> {
+        try {
+            await this.dynamoDbService.dynamoDBDocumentClient.send(
+                new UpdateCommand({
+                    TableName: this.tableName,
+                    Key: { id: conversationId },
+                    UpdateExpression: 'SET assigned_to_name = :name',
+                    ConditionExpression: 'assigned_to = :agentId',
+                    ExpressionAttributeValues: { ':name': name, ':agentId': agentId },
+                }),
+            );
+        } catch (error) {
+            if (!(error instanceof ConditionalCheckFailedException)) {
+                throw error;
+            }
+        }
+    }
+
+    /** Ids of every conversation assigned to the agent (sparse `assigned_to-index`). */
+    async getConversationIdsAssignedTo(agentId: string): Promise<string[]> {
+        const ids: string[] = [];
+        let lastEvaluatedKey: Record<string, any> | undefined;
+        do {
+            const result = await this.dynamoDbService.dynamoDBDocumentClient.send(
+                new QueryCommand({
+                    TableName: this.tableName,
+                    IndexName: 'assigned_to-index',
+                    KeyConditionExpression: 'assigned_to = :agentId',
+                    ExpressionAttributeValues: { ':agentId': agentId },
+                    ExclusiveStartKey: lastEvaluatedKey,
+                }),
+            );
+            for (const item of result.Items ?? []) {
+                ids.push(item.id as string);
+            }
+            lastEvaluatedKey = result.LastEvaluatedKey;
+        } while (lastEvaluatedKey);
+        return ids;
+    }
+
+    async countConversationsAssignedTo(agentId: string): Promise<number> {
+        let count = 0;
+        let lastEvaluatedKey: Record<string, any> | undefined;
+        do {
+            const result = await this.dynamoDbService.dynamoDBDocumentClient.send(
+                new QueryCommand({
+                    TableName: this.tableName,
+                    IndexName: 'assigned_to-index',
+                    KeyConditionExpression: 'assigned_to = :agentId',
+                    ExpressionAttributeValues: { ':agentId': agentId },
+                    Select: 'COUNT',
+                    ExclusiveStartKey: lastEvaluatedKey,
+                }),
+            );
+            count += result.Count ?? 0;
+            lastEvaluatedKey = result.LastEvaluatedKey;
+        } while (lastEvaluatedKey);
+        return count;
     }
 }
