@@ -325,8 +325,8 @@ export class FacebookAccountService {
         });
       }
 
-      // Subscribe the Page to our app's `feed` webhooks so Meta delivers its
-      // comment events to the ingress Lambda. Non-fatal: a transient failure
+      // Subscribe the Page to our app's webhooks so Meta delivers its comment
+      // and Messenger (live inbox) events to the ingress Lambda. Non-fatal: a transient failure
       // here must not break an otherwise-good connection or skip later pages.
       try {
         const subscribed = await this.facebookApiService.subscribePageToApp(
