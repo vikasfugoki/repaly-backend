@@ -517,12 +517,31 @@ export class FacebookApiService {
       }
 
       /**
-       * Subscribe a Page to THIS app's webhooks for the `feed` field, using the
+       * Webhook fields every connected Page is subscribed to: `feed` for comments,
+       * the rest for the live Messenger inbox (DMs, echoes of the Page's own
+       * replies, button clicks, delivered/seen ticks, reactions, edits, ad/m.me
+       * referrals). Each must also be subscribed on the app's Page object in the
+       * Meta dashboard, or Meta never sends it.
+       */
+      static readonly PAGE_WEBHOOK_FIELDS = [
+        'feed',
+        'messages',
+        'messaging_postbacks',
+        'message_echoes',
+        'message_deliveries',
+        'message_reads',
+        'message_reactions',
+        'message_edits',
+        'messaging_referrals',
+      ].join(',');
+
+      /**
+       * Subscribe a Page to THIS app's webhooks for PAGE_WEBHOOK_FIELDS, using the
        * Page access token. App-level field subscription (set in the Meta dashboard)
        * only declares interest; this per-Page call is what actually makes Meta
-       * deliver the Page's comment events to our ingress. Returns Graph's success
-       * flag; throws on a hard error so the caller can decide (we treat it as
-       * non-fatal at the connect site).
+       * deliver the Page's comment and Messenger events to our ingress. Returns
+       * Graph's success flag; throws on a hard error so the caller can decide (we
+       * treat it as non-fatal at the connect site).
        */
       async subscribePageToApp(
         pageId: string,
@@ -531,7 +550,10 @@ export class FacebookApiService {
         const url = `https://graph.facebook.com/v23.0/${pageId}/subscribed_apps`;
         try {
           const response = await axios.post<any>(url, null, {
-            params: { subscribed_fields: 'feed', access_token: pageAccessToken },
+            params: {
+              subscribed_fields: FacebookApiService.PAGE_WEBHOOK_FIELDS,
+              access_token: pageAccessToken,
+            },
           });
           return response.data?.success === true;
         } catch (error) {

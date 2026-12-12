@@ -4,3 +4,6 @@ node_modules
 yarn.lock
 .env
 .claude
+# Python (lambdas/)
+__pycache__/
+*.pyc
