@@ -10,6 +10,8 @@ Meta calls. Its only jobs are:
   3. Route genuine COMMENT events to the comment SQS queue, and Messenger events
      (entry[].messaging[]: DMs, echoes, postbacks, reads, deliveries, reactions,
      edits, referrals) to the FIFO DM queue, one message group per chat.
+     Pages listed in AGENT_ROUTES also get every entry, whole, on their agent's
+     queue (e.g. byrappa_agent).
   4. Return 200 fast. No Graph API calls, no DynamoDB lookups, no business logic.
 
 This is the cleaned-up Facebook equivalent of the Instagram ingress. The
@@ -27,6 +29,7 @@ import hashlib
 import hmac
 import json
 import os
+import time
 
 import boto3
 
@@ -40,6 +43,24 @@ COMMENT_SQS_URL = os.environ["FB_COMMENT_SQS_URL"]
 DM_SQS_URL = os.environ.get("FB_DM_SQS_URL")
 # Messenger events for the live inbox (fb_dm_processor). Unset = not routed.
 MESSAGING_QUEUE_URL = os.environ.get("FB_MESSAGING_QUEUE_URL")
+
+# Pages handled by an agent lambda. JSON, e.g.
+#   {"1622601571133030": {"queue": "https://sqs.../byrappa_agent_queue", "comments": "copy"}}
+# Every entry of such a page is sent whole to "queue" as
+#   {"channel": "fb", "account_id", "entry", "received_at"}.
+# "comments": "copy" = the comment queue ALSO gets the page's comments (agent in shadow);
+#             "move" = only the agent gets them (agent live for comments).
+# Messenger events keep going to MESSAGING_QUEUE_URL as well (the live inbox).
+def _agent_routes(raw):
+    try:
+        routes = json.loads(raw or "{}")
+    except ValueError:
+        print("AGENT_ROUTES is not valid JSON; ignored")
+        return {}
+    return {str(k): v for k, v in routes.items() if isinstance(v, dict) and v.get("queue")}
+
+
+AGENT_ROUTES = _agent_routes(os.environ.get("AGENT_ROUTES"))
 
 # A 200 with this body is what Meta wants to see for an accepted delivery.
 _OK = {"statusCode": 200, "body": "EVENT_RECEIVED"}
@@ -102,6 +123,22 @@ def _send(queue_url, message):
     sqs.send_message(QueueUrl=queue_url, MessageBody=json.dumps(message))
 
 
+def _route_agents(body):
+    """Send each entry of an agent page, whole, to that agent's queue. A failure is
+    logged, never retried: a Meta redelivery would duplicate the other queues."""
+    for entry in body.get("entry", []):
+        page_id = str(entry.get("id") or "")
+        route = AGENT_ROUTES.get(page_id)
+        if not route:
+            continue
+        try:
+            _send(route["queue"], {"channel": "fb", "account_id": page_id, "entry": entry,
+                                   "received_at": int(time.time())})
+            print(f"Routed entry of page {page_id} -> agent queue")
+        except Exception as exc:
+            print(f"Agent routing error for page {page_id}: {exc!r}")
+
+
 def _route_messaging(body):
     """
     Enqueue every Messenger event of the delivery on the FIFO queue as
@@ -154,6 +191,8 @@ def _route(body):
     """
     for entry in body.get("entry", []):
         page_id = str(entry.get("id") or "")
+        if (AGENT_ROUTES.get(page_id) or {}).get("comments") == "move":
+            continue  # this page's comments are handled by its agent only
         for change in entry.get("changes", []):
             if change.get("field") != "feed":
                 continue
@@ -232,6 +271,8 @@ def lambda_handler(event, context):
 
     if body.get("object") != "page":
         return _OK
+
+    _route_agents(body)
 
     try:
         _route(body)

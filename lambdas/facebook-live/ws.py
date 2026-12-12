@@ -4,8 +4,10 @@ fb_live_ws: every route of the facebook_live_ws WebSocket API, one Lambda routed
 Connect: wss://<api>/production?token=<dashboard login JWT>&account_id=<Facebook Page id>
   Refused (401/403) unless the token is valid and its user owns the Page (directly or as a linked login).
 Requests (JSON, "action" picks the route) and what comes back on the same socket:
-  {"action": "getConversations", "next": <optional>}
-      -> {"type": "conversations", "data": [chat...], "next": {...} | null}          newest first, 50 a page
+  {"action": "getConversations", "next": <optional>,
+   "filter": {"status": "unreplied" | "escalated" | null, "category": "<a Page category>" | "uncategorized" | null}}
+      -> {"type": "conversations", "filter": {...}, "categories": [the Page's categories],
+          "data": [chat...], "next": {...} | null}                                   newest first, 50 a page
   {"action": "getMessages", "psid": "...", "next": <optional>}
       -> {"type": "messages", "psid": "...", "conversation": chat, "data": [message...], "next": {...} | null}
          the latest 30, oldest first; "next" loads the 30 before them
@@ -16,6 +18,11 @@ Requests (JSON, "action" picks the route) and what comes back on the same socket
   {"action": "getUploadUrl", "psid": "...", "mime_type": "...", "size": <bytes>, "client_id": <optional>}
       -> {"type": "upload_url", "upload_url": "...", "media_key": "...", "media_type": "...",
           "content_type": "...", "expires_in": 300, "client_id": ...}
+  {"action": "setCategory", "psid": "...", "category": "<a Page category>" | null}
+      -> {"type": "category_set", "psid": "...", "category": ...}
+  {"action": "setEscalated", "psid": "...", "escalated": true | false}
+      -> {"type": "escalation_set", "psid": "...", "escalated": ...}
+  {"action": "setTags", "psid": "...", "tags": ["..."]}  -> {"type": "tags_set", "psid": "...", "tags": [...]}
   {"action": "ping"}                                    -> {"type": "pong"}
   Any problem                                           -> {"type": "error", "action": "...", "message": "...",
                                                             "client_id": ...}
@@ -196,29 +203,93 @@ def owns_page(user_id, page_id):
 
 # ---- getConversations -------------------------------------------------------------------------
 
+FILTER_PAGE_LIMIT = 200      # rows read per query while a filter is on
+FILTER_MAX_SCANNED = 3000    # stop and hand back "next" after this many rows, even if the page isn't full
+UNCATEGORIZED = "uncategorized"
+STATUS_FILTERS = {"unreplied", "escalated"}
+
+
 def get_conversations(reply, page_id, body):
+    categories = c.page_categories(page_id)
+    status, category, problem = parse_filter(body.get("filter"), categories)
+    if problem:
+        return reply.error(problem)
+
     query = {
         "IndexName": "by_last",
         "KeyConditionExpression": "page_id = :p",
         "ExpressionAttributeValues": {":p": page_id},
         "ScanIndexForward": False,
-        "Limit": CONVERSATIONS_PAGE,
+        "Limit": FILTER_PAGE_LIMIT if (status or category) else CONVERSATIONS_PAGE,
     }
+    conditions, names = [], {}
+    if status == "unreplied":
+        conditions.append("last_message_direction = :in")
+        query["ExpressionAttributeValues"][":in"] = "in"
+    elif status == "escalated":
+        conditions.append("escalated = :yes")
+        query["ExpressionAttributeValues"][":yes"] = True
+    if category == UNCATEGORIZED:
+        conditions.append("attribute_not_exists(#cat)")
+        names["#cat"] = "category"
+    elif category:
+        conditions.append("#cat = :cat")
+        names["#cat"] = "category"
+        query["ExpressionAttributeValues"][":cat"] = category
+    if conditions:
+        query["FilterExpression"] = " AND ".join(conditions)
+    if names:
+        query["ExpressionAttributeNames"] = names
+
     page_from = body.get("next")
     # The cursor is rebuilt with our own page id, so a client can't page into another Page's chats.
+    start = None
     if isinstance(page_from, dict) and page_from.get("psid") and page_from.get("last_message_at") is not None:
-        query["ExclusiveStartKey"] = {"page_id": page_id, "psid": str(page_from["psid"]),
-                                      "last_message_at": Decimal(str(page_from["last_message_at"]))}
-    result = c.conversations.query(**query)
+        start = {"page_id": page_id, "psid": str(page_from["psid"]),
+                 "last_message_at": Decimal(str(page_from["last_message_at"]))}
+
+    # A filter is applied after DynamoDB reads a page, so keep reading until the page is full.
+    rows, scanned = [], 0
+    while True:
+        if start:
+            query["ExclusiveStartKey"] = start
+        result = c.conversations.query(**query)
+        rows += result.get("Items", [])
+        scanned += result.get("ScannedCount", 0)
+        start = result.get("LastEvaluatedKey")
+        if not conditions or len(rows) >= CONVERSATIONS_PAGE or not start or scanned >= FILTER_MAX_SCANNED:
+            break
+    if len(rows) > CONVERSATIONS_PAGE:
+        rows = rows[:CONVERSATIONS_PAGE]
+        start = rows[-1]  # carry on right after the last chat sent
+
     now = c.now_ms()
-    data = [c.add_profile_url(c.to_conversation(row, now), row) for row in result.get("Items", [])]
-    last = result.get("LastEvaluatedKey")
-    print(f"conversations: page={page_id} count={len(data)} more={last is not None}")
+    data = [c.add_profile_url(c.to_conversation(row, now), row) for row in rows]
+    print(f"conversations: page={page_id} status={status} category={category} count={len(data)} "
+          f"scanned={scanned} more={start is not None}")
     return reply.send({
         "type": "conversations",
+        "filter": {"status": status, "category": category},
+        "categories": categories,
         "data": data,
-        "next": {"psid": last["psid"], "last_message_at": c.to_int(last["last_message_at"])} if last else None,
+        "next": {"psid": start["psid"], "last_message_at": c.to_int(start["last_message_at"])} if start else None,
     })
+
+
+def parse_filter(raw, categories):
+    """(status, category, problem). status: unreplied | escalated | None. category: one of the Page's
+    categories, "uncategorized" or None."""
+    if raw is None:
+        return None, None, None
+    if not isinstance(raw, dict):
+        return None, None, "filter must be an object"
+    status = raw.get("status") or None
+    if status is not None and status not in STATUS_FILTERS:
+        return None, None, "filter.status must be unreplied or escalated"
+    category = raw.get("category") or None
+    if category is not None and category != UNCATEGORIZED and category not in categories:
+        return None, None, f"Unknown category: {category}"
+    return status, category, None
 
 
 # ---- getMessages --------------------------------------------------------------------------------
@@ -430,7 +501,89 @@ def save_sent(mid, page_id, psid, row, ts):
                            ExpressionAttributeNames=names, ExpressionAttributeValues=values)
 
 
+# ---- setCategory / setEscalated / setTags -----------------------------------------------------------
+# Each changes the chat row only; fb_live_push then sends conversation_updated to every open dashboard.
+
+def set_category(reply, page_id, body):
+    psid = str(body.get("psid") or "")
+    if not PSID_PATTERN.match(psid):
+        return reply.error("psid is missing or invalid")
+    category = body.get("category")
+    if category is not None:
+        if category not in c.page_categories(page_id):
+            return reply.error(f"Unknown category: {category}")
+        update, values = "SET #cat = :cat, category_set_at = :now, updated_at = :now", {":cat": category}
+    else:
+        update, values = "REMOVE #cat, category_set_at SET updated_at = :now", {}
+    values[":now"] = c.now_ms()
+    if not update_chat(page_id, psid, update, values, {"#cat": "category"}):
+        return reply.error("Chat not found")
+    return reply.send({"type": "category_set", "psid": psid, "category": category})
+
+
+def set_escalated(reply, page_id, body):
+    psid = str(body.get("psid") or "")
+    if not PSID_PATTERN.match(psid):
+        return reply.error("psid is missing or invalid")
+    escalated = body.get("escalated")
+    if not isinstance(escalated, bool):
+        return reply.error("escalated must be true or false")
+    if escalated:
+        update = "SET escalated = :yes, escalated_at = :now, updated_at = :now"
+        values = {":yes": True, ":now": c.now_ms()}
+    else:
+        update, values = "REMOVE escalated, escalated_at SET updated_at = :now", {":now": c.now_ms()}
+    if not update_chat(page_id, psid, update, values):
+        return reply.error("Chat not found")
+    return reply.send({"type": "escalation_set", "psid": psid, "escalated": escalated})
+
+
+def set_tags(reply, page_id, body):
+    psid = str(body.get("psid") or "")
+    if not PSID_PATTERN.match(psid):
+        return reply.error("psid is missing or invalid")
+    raw = body.get("tags")
+    if not isinstance(raw, list) or not all(isinstance(t, str) for t in raw):
+        return reply.error("tags must be a list of text")
+    tags, seen = [], set()
+    for tag in raw:
+        tag = tag.strip()
+        if not tag or tag.lower() in seen:
+            continue
+        if len(tag) > c.MAX_TAG_CHARS:
+            return reply.error(f"A tag can be at most {c.MAX_TAG_CHARS} characters")
+        seen.add(tag.lower())
+        tags.append(tag)
+    if len(tags) > c.MAX_TAGS:
+        return reply.error(f"At most {c.MAX_TAGS} tags")
+    if tags:
+        update, values = "SET tags = :t, updated_at = :now", {":t": tags, ":now": c.now_ms()}
+    else:
+        update, values = "REMOVE tags SET updated_at = :now", {":now": c.now_ms()}
+    if not update_chat(page_id, psid, update, values):
+        return reply.error("Chat not found")
+    return reply.send({"type": "tags_set", "psid": psid, "tags": tags})
+
+
+def update_chat(page_id, psid, update, values, names=None):
+    """False when the chat doesn't exist (never creates one)."""
+    params = {"Key": {"page_id": page_id, "psid": psid}, "UpdateExpression": update,
+              "ConditionExpression": "attribute_exists(psid)", "ExpressionAttributeValues": values}
+    if names:
+        params["ExpressionAttributeNames"] = names
+    try:
+        c.conversations.update_item(**params)
+        return True
+    except ClientError as exc:
+        if c.is_condition_failure(exc):
+            return False
+        raise
+
+
 ROUTES = {
+    "setCategory": set_category,
+    "setEscalated": set_escalated,
+    "setTags": set_tags,
     "getConversations": get_conversations,
     "getMessages": get_messages,
     "markRead": mark_read,

@@ -43,6 +43,11 @@ LABELS = {
     "sticker": "[Sticker]", "template": "[Card]", "fallback": "[Link]", "postback": "[Button]",
 }
 LIKE_STICKER_IDS = {369239263222822, 369239343222814, 369239383222810}  # the small / medium / large thumbs up
+# Each Page has its own chat categories, stored as a list in facebook_account_repository.dm_categories
+# (not "category": that attribute is the Page's own Facebook category). No list set -> these.
+DEFAULT_CATEGORIES = ["potential_buyer", "inquiry", "spam", "collaboration"]
+MAX_TAGS = 20
+MAX_TAG_CHARS = 30
 
 _config = Config(retries={"mode": "standard", "max_attempts": 5})
 dynamodb = boto3.resource("dynamodb", region_name=REGION, config=_config)
@@ -150,6 +155,14 @@ def to_conversation(row, now):
         "read_watermark": to_int(row.get("read_watermark")),
         "delivered_watermark": to_int(row.get("delivered_watermark")),
         "referral": row.get("last_referral"),
+        # The customer's message is the last one in the chat: nobody (dashboard, automation, Page inbox) replied.
+        "unreplied": row.get("last_message_direction") == "in",
+        "escalated": bool(row.get("escalated")),
+        "escalated_at": to_int(row.get("escalated_at")),
+        "category": row.get("category"),                   # one of the Page's categories, or null
+        "tags": list(row.get("tags") or []),               # the seller's own labels on this customer
+        "first_contact_at": to_int(row.get("created_at")),
+        "last_customer_message_at": last_inbound,
     }
 
 
@@ -229,6 +242,18 @@ def touch_conversation(page_id, psid, *, ts, preview, direction, source, mid, in
         if is_condition_failure(exc):
             return False
         raise
+
+
+def page_categories(page_id):
+    """The Page's chat categories: facebook_account_repository.dm_categories, else DEFAULT_CATEGORIES."""
+    row = pages.get_item(Key={"id": str(page_id)}, ProjectionExpression="dm_categories").get("Item") or {}
+    seen, categories = set(), []
+    for value in row.get("dm_categories") or []:
+        name = value.strip() if isinstance(value, str) else ""
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            categories.append(name)
+    return categories or list(DEFAULT_CATEGORIES)
 
 
 def get_page(page_id):

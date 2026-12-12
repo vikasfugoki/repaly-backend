@@ -41,6 +41,7 @@ except ImportError:  # stub just enough for the modules to import
 
 import common  # noqa: E402
 import processor  # noqa: E402
+import ws  # noqa: E402
 
 PAGE, PSID = "1000000000000001", "2000000000000002"
 
@@ -167,6 +168,91 @@ class ShapeTest(unittest.TestCase):
 
     def test_to_dynamo_turns_floats_into_decimal(self):
         self.assertEqual(common.to_dynamo({"a": 1.5, "b": [2.25]}), {"a": Decimal("1.5"), "b": [Decimal("2.25")]})
+
+
+class FakeReply:
+    def __init__(self):
+        self.sent = []
+        self.client_id = None
+
+    def send(self, payload):
+        self.sent.append(payload)
+        return {"statusCode": 200}
+
+    def error(self, message):
+        return self.send({"type": "error", "message": message})
+
+
+class FakePages:
+    def __init__(self, item):
+        self.item = item
+
+    def get_item(self, **kwargs):
+        return {"Item": self.item} if self.item is not None else {}
+
+
+class InboxDetailsTest(unittest.TestCase):
+    def setUp(self):
+        self._pages, self._update = common.pages, ws.update_chat
+        self.updates = []
+        ws.update_chat = lambda page_id, psid, update, values, names=None: (
+            self.updates.append((update, values)) or True)
+
+    def tearDown(self):
+        common.pages, ws.update_chat = self._pages, self._update
+
+    def test_page_categories_default_and_custom(self):
+        common.pages = FakePages(None)
+        self.assertEqual(common.page_categories("p"), ["potential_buyer", "inquiry", "spam", "collaboration"])
+        common.pages = FakePages({"dm_categories": []})
+        self.assertEqual(common.page_categories("p"), common.DEFAULT_CATEGORIES)
+        common.pages = FakePages({"dm_categories": [" saree_order ", "Bulk", "bulk", "", 5]})
+        self.assertEqual(common.page_categories("p"), ["saree_order", "Bulk"])
+
+    def test_chat_shape_has_details_and_status(self):
+        row = {"psid": PSID, "last_message_direction": "in", "escalated": True, "escalated_at": Decimal(7),
+               "category": "inquiry", "tags": ["vip"], "created_at": Decimal(5), "last_inbound_at": Decimal(9)}
+        chat = common.to_conversation(row, 10)
+        self.assertEqual((chat["unreplied"], chat["escalated"], chat["escalated_at"]), (True, True, 7))
+        self.assertEqual((chat["category"], chat["tags"]), ("inquiry", ["vip"]))
+        self.assertEqual((chat["first_contact_at"], chat["last_customer_message_at"]), (5, 9))
+        replied = common.to_conversation({"psid": PSID, "last_message_direction": "out"}, 10)
+        self.assertEqual((replied["unreplied"], replied["escalated"], replied["category"], replied["tags"]),
+                         (False, False, None, []))
+
+    def test_parse_filter(self):
+        cats = ["potential_buyer", "inquiry"]
+        self.assertEqual(ws.parse_filter(None, cats), (None, None, None))
+        self.assertEqual(ws.parse_filter({"status": "unreplied"}, cats), ("unreplied", None, None))
+        self.assertEqual(ws.parse_filter({"status": "escalated", "category": "inquiry"}, cats),
+                         ("escalated", "inquiry", None))
+        self.assertEqual(ws.parse_filter({"category": "uncategorized"}, cats), (None, "uncategorized", None))
+        self.assertIsNotNone(ws.parse_filter({"status": "spam"}, cats)[2])
+        self.assertIsNotNone(ws.parse_filter({"category": "Escalate"}, cats)[2])
+        self.assertIsNotNone(ws.parse_filter("unreplied", cats)[2])
+
+    def test_set_category_checks_the_pages_list(self):
+        common.pages = FakePages({"dm_categories": ["saree_order"]})
+        reply = FakeReply()
+        ws.set_category(reply, "p", {"psid": PSID, "category": "inquiry"})
+        self.assertEqual(reply.sent[-1]["type"], "error")
+        ws.set_category(reply, "p", {"psid": PSID, "category": "saree_order"})
+        self.assertEqual(reply.sent[-1], {"type": "category_set", "psid": PSID, "category": "saree_order"})
+        ws.set_category(reply, "p", {"psid": PSID, "category": None})
+        self.assertTrue(self.updates[-1][0].startswith("REMOVE"))
+
+    def test_set_escalated_and_tags(self):
+        reply = FakeReply()
+        ws.set_escalated(reply, "p", {"psid": PSID, "escalated": "yes"})
+        self.assertEqual(reply.sent[-1]["type"], "error")
+        ws.set_escalated(reply, "p", {"psid": PSID, "escalated": True})
+        self.assertEqual(reply.sent[-1]["escalated"], True)
+        ws.set_tags(reply, "p", {"psid": PSID, "tags": [" VIP ", "vip", "", "repeat buyer"]})
+        self.assertEqual(reply.sent[-1]["tags"], ["VIP", "repeat buyer"])
+        ws.set_tags(reply, "p", {"psid": PSID, "tags": ["x" * 31]})
+        self.assertEqual(reply.sent[-1]["type"], "error")
+        ws.set_tags(reply, "p", {"psid": PSID, "tags": []})
+        self.assertTrue(self.updates[-1][0].startswith("REMOVE tags"))
 
 
 if __name__ == "__main__":
