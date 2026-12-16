@@ -35,6 +35,7 @@ import {
   AssignDmConversationDto,
   DeleteDmAgentQueryDto,
   DmAgentNameDto,
+  SetDmAgentPausedDto,
   SetDmAutoAssignDto,
 } from '@database/dto/dm-agents.dto';
 import { InstagramDmAssignmentService } from './instagram-dm-assignment.service';
@@ -737,6 +738,17 @@ export class InstagramAccountController {
     @Body() body: DmAgentNameDto,
   ) {
     return this.dmAssignmentService.renameAgent(accountId, agentId, body.name);
+  }
+
+  // A paused agent keeps its chats but gets no new ones until resumed.
+  @InstagramResourceType('account')
+  @Put(':accountId/dm/agents/:agentId/pause')
+  setDmAgentPaused(
+    @Param('accountId') accountId: string,
+    @Param('agentId') agentId: string,
+    @Body() body: SetDmAgentPausedDto,
+  ) {
+    return this.dmAssignmentService.setAgentPaused(accountId, agentId, body.paused);
   }
 
   // transfer_to: another agent's id, or "unassigned".
