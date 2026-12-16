@@ -6,6 +6,8 @@ export interface DmAgent {
   id: string;
   name: string;
   created_at: string;
+  /** A paused agent keeps its chats but is skipped when new ones are handed out. */
+  paused: boolean;
 }
 
 /**
@@ -38,7 +40,11 @@ export class InstagramDmAgentsRepositoryService {
     const item = result.Item ?? {};
     return {
       account_id: accountId,
-      agents: (item.agents as DmAgent[]) ?? [],
+      // Agents saved before pausing existed have no `paused`.
+      agents: ((item.agents as DmAgent[]) ?? []).map((agent) => ({
+        ...agent,
+        paused: agent.paused === true,
+      })),
       auto_assign: item.auto_assign === true,
       rr_counter: item.rr_counter as number | undefined,
       updated_at: item.updated_at as string | undefined,
@@ -80,6 +86,28 @@ export class InstagramDmAgentsRepositoryService {
         ExpressionAttributeNames: { '#name': 'name' },
         ExpressionAttributeValues: {
           ':name': name,
+          ':id': agentId,
+          ':now': new Date().toISOString(),
+        },
+      }),
+    );
+  }
+
+  /** Pauses or resumes the agent at `index`, failing if that slot no longer holds `agentId`. */
+  async setAgentPaused(
+    accountId: string,
+    index: number,
+    agentId: string,
+    paused: boolean,
+  ): Promise<void> {
+    await this.dynamoDbService.dynamoDBDocumentClient.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key: { account_id: accountId },
+        UpdateExpression: `SET agents[${index}].paused = :paused, updated_at = :now`,
+        ConditionExpression: `agents[${index}].id = :id`,
+        ExpressionAttributeValues: {
+          ':paused': paused,
           ':id': agentId,
           ':now': new Date().toISOString(),
         },
