@@ -25,6 +25,11 @@ export class SetDmAutoAssignDto {
   enabled: boolean;
 }
 
+export class SetDmAgentPausedDto {
+  @IsBoolean()
+  paused: boolean;
+}
+
 export class AssignDmConversationDto {
   /** Agent id to assign the chat to, or null to leave it unassigned. */
   @ValidateIf((o: AssignDmConversationDto) => o.agent_id !== null)

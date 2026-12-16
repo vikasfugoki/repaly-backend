@@ -9,7 +9,7 @@ jest.mock('@database/dto/dm-agents.dto', () => ({ UNASSIGNED: 'unassigned' }), {
 import { InstagramDmAssignmentService } from './instagram-dm-assignment.service';
 
 const ACCOUNT = 'acc-1';
-type Agent = { id: string; name: string; created_at: string };
+type Agent = { id: string; name: string; created_at: string; paused: boolean };
 type Conversation = { id: string; account_id: string; assigned_to?: string; assigned_to_name?: string };
 
 /** In-memory stand-ins for the two DynamoDB tables, with the same conditional semantics. */
@@ -23,6 +23,10 @@ function setup(agents: Agent[], conversations: Conversation[]) {
     renameAgent: async (_: string, index: number, id: string, name: string) => {
       if (config.agents[index]?.id !== id) throw new ConditionalCheckFailedException({ message: 'changed', $metadata: {} });
       config.agents[index] = { ...config.agents[index], name };
+    },
+    setAgentPaused: async (_: string, index: number, id: string, paused: boolean) => {
+      if (config.agents[index]?.id !== id) throw new ConditionalCheckFailedException({ message: 'changed', $metadata: {} });
+      config.agents[index] = { ...config.agents[index], paused };
     },
     removeAgent: async (_: string, index: number, id: string) => {
       if (config.agents[index]?.id !== id) throw new ConditionalCheckFailedException({ message: 'changed', $metadata: {} });
@@ -53,8 +57,8 @@ function setup(agents: Agent[], conversations: Conversation[]) {
   return { service, config, rows };
 }
 
-const riya: Agent = { id: 'a-riya', name: 'Riya', created_at: 't' };
-const aman: Agent = { id: 'a-aman', name: 'Aman', created_at: 't' };
+const riya: Agent = { id: 'a-riya', name: 'Riya', created_at: 't', paused: false };
+const aman: Agent = { id: 'a-aman', name: 'Aman', created_at: 't', paused: false };
 
 describe('DM agent assignment', () => {
   it('adds agents and rejects a duplicate name regardless of case', async () => {
@@ -88,6 +92,31 @@ describe('DM agent assignment', () => {
     const { service, rows } = setup([riya], [{ id: 'c1', account_id: ACCOUNT, assigned_to: riya.id, assigned_to_name: 'Riya' }]);
     await service.renameAgent(ACCOUNT, riya.id, 'Riya S');
     expect(rows.get('c1')?.assigned_to_name).toBe('Riya S');
+  });
+
+  it('pauses and resumes an agent without touching its chats', async () => {
+    const { service, config, rows } = setup([riya, aman], [{ id: 'c1', account_id: ACCOUNT, assigned_to: aman.id, assigned_to_name: 'Aman' }]);
+    await expect(service.setAgentPaused(ACCOUNT, aman.id, true)).resolves.toEqual({ ...aman, paused: true });
+    expect(config.agents.map((a) => a.paused)).toEqual([false, true]);
+    expect(rows.get('c1')?.assigned_to).toBe(aman.id);
+    await expect(service.getAgents(ACCOUNT)).resolves.toMatchObject({
+      agents: [
+        { id: riya.id, paused: false, assigned_count: 0 },
+        { id: aman.id, paused: true, assigned_count: 1 },
+      ],
+    });
+
+    await service.setAgentPaused(ACCOUNT, aman.id, false);
+    expect(config.agents.map((a) => a.paused)).toEqual([false, false]);
+    await expect(service.setAgentPaused(ACCOUNT, 'nobody', true)).rejects.toThrow('not found');
+  });
+
+  it('reports a conflict when the list changed while pausing', async () => {
+    const { service, config } = setup([riya, aman], []);
+    const pausing = service.setAgentPaused(ACCOUNT, aman.id, true);
+    config.agents.shift();
+    await expect(pausing).rejects.toThrow('list changed');
+    expect(config.agents).toEqual([aman]);
   });
 
   it("moves a deleted agent's chats to another agent", async () => {

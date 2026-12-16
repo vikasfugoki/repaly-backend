@@ -22,7 +22,8 @@ const WRITE_CONCURRENCY = 10;
  * A chat's assignee lives on its `instagram_messages_details` row as
  * `assigned_to` (agent id) and `assigned_to_name`; no `assigned_to` means
  * Unassigned. New chats are assigned round-robin by the
- * handleSendMessageWebSocket Lambda when the account has `auto_assign` on.
+ * handleSendMessageWebSocket Lambda when the account has `auto_assign` on, and
+ * by the unpaqd_agent Lambda for Unpaqd. Both must skip agents with `paused`.
  */
 @Injectable()
 export class InstagramDmAssignmentService {
@@ -58,6 +59,7 @@ export class InstagramDmAssignmentService {
       id: uuidv4(),
       name,
       created_at: new Date().toISOString(),
+      paused: false,
     };
     await this.agentsRepository.addAgent(accountId, agent);
     return agent;
@@ -83,6 +85,24 @@ export class InstagramDmAssignmentService {
     );
 
     return { ...agents[index], name };
+  }
+
+  /**
+   * Pauses or resumes the agent. Its chats stay with it, and staff can still
+   * assign chats to it by hand; only the automatic turns skip a paused agent.
+   */
+  async setAgentPaused(
+    accountId: string,
+    agentId: string,
+    paused: boolean,
+  ): Promise<DmAgent> {
+    const { agents } = await this.agentsRepository.getConfig(accountId);
+    const index = this.indexOf(agents, agentId);
+
+    await this.whileListUnchanged(() =>
+      this.agentsRepository.setAgentPaused(accountId, index, agentId, paused),
+    );
+    return { ...agents[index], paused };
   }
 
   /**
