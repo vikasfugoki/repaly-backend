@@ -811,6 +811,27 @@ export class WhatsappAccountService {
       );
     }
 
+    return this.postTemplate(accountId, accessToken, { ...body, to });
+  }
+
+  /**
+   * Sends a template the caller has already checked is approved: one call to
+   * Meta. For sheet workflows, which check a template once when a rule is saved
+   * and then send it for many rows.
+   */
+  async sendCheckedTemplate(
+    accountId: string,
+    body: { to: string; templateName: string; language: string; components?: any[] },
+  ) {
+    const { accessToken } = await this.requireConnection(accountId);
+    return this.postTemplate(accountId, accessToken, body);
+  }
+
+  private async postTemplate(
+    accountId: string,
+    accessToken: string,
+    body: { to: string; templateName: string; language: string; components?: any[] },
+  ) {
     const templatePayload: Record<string, any> = {
       name: body.templateName,
       language: { code: body.language },
@@ -827,7 +848,7 @@ export class WhatsappAccountService {
       },
       body: JSON.stringify({
         messaging_product: 'whatsapp',
-        to,
+        to: body.to,
         type: 'template',
         template: templatePayload,
       }),
@@ -845,7 +866,7 @@ export class WhatsappAccountService {
     return {
       success: true,
       message_id: result?.messages?.[0]?.id ?? null,
-      to: result?.contacts?.[0]?.wa_id ?? to,
+      to: result?.contacts?.[0]?.wa_id ?? body.to,
     };
   }
 

@@ -214,6 +214,110 @@ Errors: `400` template not found / not approved / missing `to` · `502` Meta rej
 
 ---
 
+## 8. Sheet workflows (order updates from a sheet)
+
+Intent: the number follows a spreadsheet by its **public link**. The backend reads
+it again every few minutes; when a row is new, or the value in its status column
+changes, the customer in that row gets the template set for that status.
+
+All routes are under `/whatsapp/:accountId/sheet-workflows`.
+
+**Links that work:** a Google Sheet shared with "Anyone with the link" (the tab in
+the link is the one read), or a link that downloads an `.xlsx` or `.csv` file.
+The first row names the columns. Limits: 10,000 rows, 60 columns, 3 MB, and 10
+sheets per number.
+
+### Screens
+
+1. **Connect:** paste the link → `preview` → show the columns → the seller picks
+   the key column (different on every row, e.g. Order ID), the phone column, the
+   name column (optional) and the status column → adds one rule per status → `create`.
+2. **A rule:** a status value, an approved template (`GET :accountId/templates`),
+   and what fills each `{{variable}}` of its body: text with `{{row.<column>}}`
+   and `{{contact.name}}` in it.
+3. **List / detail:** the last check, `lastError` in red as it is, pause/resume,
+   "check now", "skip changes", the sent messages, delete.
+
+### Routes
+
+| Route | Body | Does |
+|---|---|---|
+| `POST /preview` | `{ url }` | Reads the link, saves nothing |
+| `POST /` | see below | Creates it. Rows already in the sheet are only remembered: nothing is sent for them |
+| `GET /`, `GET /:workflowId` | | `{ workflows }` / `{ workflow }` |
+| `PUT /:workflowId` | any of `name, phoneColumn, nameColumn, statusColumn, rules, sendForNewRows, checkEveryMinutes, paused` | The link and the key column cannot change |
+| `POST /:workflowId/check` | | Reads the sheet now; answers `{ workflow, sends: { sent, failed, waiting } }` |
+| `POST /:workflowId/skip-changes` | | Remembers the sheet as it is, sends nothing (after a bulk edit: pause → edit → this → resume) |
+| `POST /:workflowId/test` | `{ rowKey }` or `{ row: { column: value } }` | What that row would be sent. Sends nothing |
+| `GET /:workflowId/sends?limit=&cursor=` | | The messages, newest first |
+| `DELETE /:workflowId` | | |
+
+```jsonc
+// POST /preview → 201
+{ "success": true, "source": "google_sheets", "columns": ["Order ID", "Customer", "Phone", "Status"],
+  "rowCount": 240, "rows": [{ "Order ID": "#1001", "Customer": "Ravi", "Phone": "9876543210", "Status": "Shipped" }] }
+
+// POST / request
+{
+  "name": "Orders",
+  "url": "https://docs.google.com/spreadsheets/d/.../edit?gid=0",
+  "keyColumn": "Order ID",
+  "phoneColumn": "Phone",
+  "nameColumn": "Customer",          // optional
+  "statusColumn": "Status",
+  "sendForNewRows": true,            // optional, default true: a new row whose status has a rule is messaged too
+  "checkEveryMinutes": 15,           // optional, 5 to 1440
+  "rules": [
+    { "status": "Shipped", "templateName": "order_shipped", "language": "en",
+      "variables": { "1": "{{contact.name}}", "2": "{{row.Order ID}}" } },
+    { "status": "Delivered", "templateName": "order_delivered", "language": "en" }
+  ]
+}
+
+// a workflow, as every route returns it
+{
+  "id": "5b0c…", "name": "Orders", "url": "…", "source": "google_sheets",
+  "columns": ["Order ID", "Customer", "Phone", "Status"],
+  "keyColumn": "Order ID", "phoneColumn": "Phone", "nameColumn": "Customer", "statusColumn": "Status",
+  "rules": [{ "status": "Shipped", "templateName": "order_shipped", "language": "en", "variables": { "1": "…", "2": "…" } }],
+  "sendForNewRows": true, "checkEveryMinutes": 15, "paused": false,
+  "lastCheckedAt": "2026-12-18T10:00:00.000Z", "nextCheckAt": "2026-12-18T10:15:00.000Z",
+  "lastResult": { "rows": 240, "added": 1, "changed": 3, "queued": 4,
+                  "withoutKey": 0, "repeatedKey": 0, "withoutPhone": 2 },
+  "lastError": null,                 // why the last read failed, in words to show; the sheet is paused after 20 in a row
+  "createdAt": "…"
+}
+
+// GET /:workflowId/sends
+{ "success": true, "nextCursor": "eyJ…",   // null on the last page
+  "sends": [{ "id": "#1001#2", "rowKey": "#1001", "to": "919876543210", "contactName": "Ravi",
+              "status": "Shipped", "templateName": "order_shipped", "language": "en",
+              "state": "sent",              // pending | sending | sent | failed
+              "error": null, "messageId": "wamid.HBg…", "createdAt": "…", "sentAt": "…" }] }
+
+// POST /:workflowId/test
+{ "success": true, "matched": true, "status": "Shipped", "to": "919876543210",
+  "templateName": "order_shipped", "language": "en",
+  "variables": { "1": "Ravi", "2": "#1001" }, "emptyVariables": [],
+  "preview": "Hi Ravi, order #1001 is on its way." }
+// or { "success": true, "matched": false, "reason": "No rule is set for the status \"Packed\"." }
+```
+
+Things to know:
+
+- Status values are matched without regard to case or spaces around ("shipped " = "Shipped").
+- Only a change of the **status** column sends a message. Edits to other columns do not.
+- A template may have any number of variables in its body. Variables in the header
+  or buttons, and photo, video or document headers, are refused when the rule is saved.
+- Rows with nothing in the key column, a key an earlier row has, or no usable phone
+  number are left out and counted in `lastResult`. A 10-digit number is taken as Indian (+91).
+- A send whose variable comes out empty for its row is saved as `failed` with the reason.
+  A message that could not go out within 24 hours is dropped, not sent late.
+- Errors: `400` with a `message` to show as it is (unreadable link, missing column,
+  template not approved, sheet being read right now) · `404` no such workflow.
+
+---
+
 ## Error shape
 
 | Status | Meaning |
