@@ -60,6 +60,7 @@ import * as serverless from 'aws-serverless-express';
 
 import { JwtAuthGuard } from './modules/auth/jwt-auth.guard';
 import { AuthService } from './modules/auth/auth.service';
+import { runScheduledJob, scheduledJobOf } from './scheduled-jobs';
 
 let app;
 let server;
@@ -118,6 +119,11 @@ export const handler: Handler = async (event: APIGatewayProxyEvent, context: Con
   console.log('Raw event:', JSON.stringify(event, null, 2));
   if (!server) {
     await bootstrap();
+  }
+  // An EventBridge schedule calls this same Lambda for background work, not for a request.
+  const job = scheduledJobOf(event);
+  if (job) {
+    return runScheduledJob(app, job, context);
   }
   return serverless.proxy(server, event, context, 'PROMISE').promise;
 };
