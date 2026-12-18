@@ -62,6 +62,12 @@ export interface SheetWorkflow {
 export type SendState = 'pending' | 'sending' | 'sent' | 'failed';
 
 /**
+ * What a send is shown as. `sent` means Meta took the message; `delivered`,
+ * `read` and a later `failed` are what Meta reported about it afterwards.
+ */
+export type PublicSendState = SendState | 'delivered' | 'read';
+
+/**
  * One message for one row, in `whatsapp_sheet_workflow_sends`:
  *   - `workflow_id` (partition key)
  *   - `send_id` (sort key) = "<row key>#<row version>", so a change found twice is saved once

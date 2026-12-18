@@ -1,6 +1,11 @@
 import { randomUUID } from 'crypto';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { WhatsappBusinessAccountRepositoryService } from '@database/dynamodb/repository-services/whatsapp.business.account.service';
+import {
+  type MessageStatus,
+  type MetaStatusError,
+  WhatsappMessageStatusRepositoryService,
+} from '@database/dynamodb/repository-services/whatsapp.message.status.service';
 import { WhatsappSheetWorkflowRowRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.row.service';
 import { WhatsappSheetWorkflowSendRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.send.service';
 import { WhatsappSheetWorkflowRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.service';
@@ -24,6 +29,7 @@ import {
 } from './workflow-rules';
 import type {
   CheckResult,
+  PublicSendState,
   SheetWorkflow,
   SheetWorkflowRule,
   SheetWorkflowSend,
@@ -111,6 +117,7 @@ export class WhatsappSheetWorkflowService {
     private readonly sendRepository: WhatsappSheetWorkflowSendRepositoryService,
     private readonly accountRepository: WhatsappBusinessAccountRepositoryService,
     private readonly whatsappAccountService: WhatsappAccountService,
+    private readonly messageStatusRepository: WhatsappMessageStatusRepositoryService,
   ) {}
 
   /** Reads a link without saving anything, to choose its columns from. */
@@ -303,7 +310,10 @@ export class WhatsappSheetWorkflowService {
     return this.get(accountId, workflowId);
   }
 
-  /** The messages it made, the newest first. */
+  /**
+   * The messages it made, the newest first. One that Meta took shows what Meta
+   * reported about it since: delivered, read, or failed with Meta's reason.
+   */
   async sends(
     accountId: string,
     workflowId: string,
@@ -319,11 +329,30 @@ export class WhatsappSheetWorkflowService {
           throw badRequest('cursor is invalid.');
         throw error;
       });
+    const reported = await this.reportedBy(page.sends);
     return {
       success: true,
-      sends: page.sends.map(toPublicSend),
+      sends: page.sends.map((send) =>
+        toPublicSend(send, reported.get(send.message_id ?? '')),
+      ),
       nextCursor: page.nextCursor,
     };
+  }
+
+  /** Meta's word on the messages it took. The list is still shown when this cannot be read. */
+  private async reportedBy(
+    sends: SheetWorkflowSend[],
+  ): Promise<Map<string, MessageStatus>> {
+    const taken = sends.flatMap((send) =>
+      send.state === 'sent' && send.message_id ? [send.message_id] : [],
+    );
+    if (taken.length === 0) return new Map();
+    try {
+      return await this.messageStatusRepository.getMany(taken);
+    } catch (error) {
+      console.error('Sheet workflow sends: no delivery status:', error);
+      return new Map();
+    }
   }
 
   /**
@@ -942,17 +971,45 @@ const toPublic = (workflow: SheetWorkflow) => ({
   createdAt: workflow.created_at,
 });
 
-const toPublicSend = (send: SheetWorkflowSend) => ({
-  id: send.send_id,
-  rowKey: send.row_key,
-  to: send.to,
-  contactName: send.contact_name,
-  status: send.status_value,
-  templateName: send.template_name,
-  language: send.language,
-  state: send.state,
-  error: send.error,
-  messageId: send.message_id,
-  createdAt: send.created_at,
-  sentAt: send.sent_at,
-});
+const REPORTED_STATES: Record<string, PublicSendState> = {
+  SENT: 'sent',
+  DELIVERED: 'delivered',
+  READ: 'read',
+  FAILED: 'failed',
+};
+
+/** Why Meta did not deliver a message it had taken, in words to show. */
+function undeliveredReason(errors: MetaStatusError[]): string {
+  const [error] = errors;
+  const title =
+    error?.title || error?.message || 'WhatsApp could not deliver it';
+  const details = error?.error_data?.details;
+  return [
+    error?.code ? `${title} (${error.code})` : title,
+    details && details !== title ? details : null,
+  ]
+    .filter(Boolean)
+    .join('. ');
+}
+
+const toPublicSend = (send: SheetWorkflowSend, reported?: MessageStatus) => {
+  const state: PublicSendState =
+    (reported && REPORTED_STATES[reported.status.toUpperCase()]) ?? send.state;
+  return {
+    id: send.send_id,
+    rowKey: send.row_key,
+    to: send.to,
+    contactName: send.contact_name,
+    status: send.status_value,
+    templateName: send.template_name,
+    language: send.language,
+    state,
+    error:
+      reported && state === 'failed'
+        ? undeliveredReason(reported.errors)
+        : send.error,
+    messageId: send.message_id,
+    createdAt: send.created_at,
+    sentAt: send.sent_at,
+  };
+};

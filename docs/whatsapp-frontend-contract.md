@@ -292,8 +292,9 @@ sheets per number.
 { "success": true, "nextCursor": "eyJ…",   // null on the last page
   "sends": [{ "id": "#1001#2", "rowKey": "#1001", "to": "919876543210", "contactName": "Ravi",
               "status": "Shipped", "templateName": "order_shipped", "language": "en",
-              "state": "sent",              // pending | sending | sent | failed
-              "error": null, "messageId": "wamid.HBg…", "createdAt": "…", "sentAt": "…" }] }
+              "state": "sent",              // pending | sending | sent | delivered | read | failed
+              "error": null,                // why, when failed: show it as it is
+              "messageId": "wamid.HBg…", "createdAt": "…", "sentAt": "…" }] }
 
 // POST /:workflowId/test
 { "success": true, "matched": true, "status": "Shipped", "to": "919876543210",
@@ -313,6 +314,11 @@ Things to know:
   number are left out and counted in `lastResult`. A 10-digit number is taken as Indian (+91).
 - A send whose variable comes out empty for its row is saved as `failed` with the reason.
   A message that could not go out within 24 hours is dropped, not sent late.
+- `sent` only means Meta took the message. What Meta reports afterwards shows in the
+  same `state`: `delivered`, `read`, or `failed` with Meta's reason in `error` (for
+  example billing that is not set up). It arrives a few seconds after the send, so
+  fetch the sends again shortly after a check. The `sends` counts of `check` are from
+  before that.
 - Errors: `400` with a `message` to show as it is (unreadable link, missing column,
   template not approved, sheet being read right now) · `404` no such workflow.
 

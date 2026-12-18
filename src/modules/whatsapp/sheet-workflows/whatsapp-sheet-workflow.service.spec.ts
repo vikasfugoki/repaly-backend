@@ -21,6 +21,11 @@ jest.mock(
   () => ({ WhatsappSheetWorkflowSendRepositoryService: class {} }),
   { virtual: true },
 );
+jest.mock(
+  '@database/dynamodb/repository-services/whatsapp.message.status.service',
+  () => ({ WhatsappMessageStatusRepositoryService: class {} }),
+  { virtual: true },
+);
 jest.mock('../whatsapp.service', () => ({ WhatsappAccountService: class {} }));
 
 import { SheetReadError } from './reading/sheet-read.error';
@@ -217,6 +222,9 @@ describe('WhatsappSheetWorkflowService', () => {
   let templates: Record<string, any>;
   let delivered: { to: string; templateName: string; components: any[] }[];
   let metaError: (to: string) => Error | null;
+  /** What Meta reported about a message after taking it, by its id. */
+  let reported: Map<string, { status: string; errors: object[] }>;
+  let statusesDown: boolean;
   let service: WhatsappSheetWorkflowService;
 
   const shipped = {
@@ -270,6 +278,8 @@ describe('WhatsappSheetWorkflowService', () => {
     accountExists = true;
     delivered = [];
     metaError = () => null;
+    reported = new Map();
+    statusesDown = false;
     templates = {
       order_shipped: approved(
         'order_shipped',
@@ -319,6 +329,16 @@ describe('WhatsappSheetWorkflowService', () => {
         };
       },
     };
+    const statuses = {
+      getMany: async (wamids: string[]) => {
+        if (statusesDown) throw new Error('DynamoDB is down');
+        return new Map(
+          wamids.flatMap((wamid) =>
+            reported.has(wamid) ? [[wamid, reported.get(wamid)!] as const] : [],
+          ),
+        );
+      },
+    };
     service = new WhatsappSheetWorkflowService(
       reader as any,
       workflows as any,
@@ -326,6 +346,7 @@ describe('WhatsappSheetWorkflowService', () => {
       sends as any,
       accounts as any,
       whatsapp as any,
+      statuses as any,
     );
   });
 
@@ -1002,6 +1023,52 @@ describe('WhatsappSheetWorkflowService', () => {
       await expect(service.sends('another-number', id, {})).rejects.toThrow(
         'Sheet workflow not found',
       );
+    });
+
+    it('shows what Meta did with a message after taking it', async () => {
+      const id = await created();
+      await runWith(id, withStatus('Shipped'));
+      const state = async () => {
+        const [send] = (await service.sends(ACCOUNT, id, {})).sends;
+        return { state: send.state, error: send.error };
+      };
+
+      expect(await state()).toEqual({ state: 'sent', error: null });
+
+      reported.set('wamid.1', { status: 'DELIVERED', errors: [] });
+      expect(await state()).toEqual({ state: 'delivered', error: null });
+
+      reported.set('wamid.1', { status: 'READ', errors: [] });
+      expect(await state()).toEqual({ state: 'read', error: null });
+
+      reported.set('wamid.1', {
+        status: 'FAILED',
+        errors: [
+          {
+            code: 131042,
+            title: 'Business eligibility payment issue',
+            message: 'Business eligibility payment issue',
+            error_data: {
+              details: 'Your WhatsApp Business account currency is not set.',
+            },
+          },
+        ],
+      });
+      expect(await state()).toEqual({
+        state: 'failed',
+        error:
+          'Business eligibility payment issue (131042). Your WhatsApp Business account currency is not set.',
+      });
+
+      reported.set('wamid.1', { status: 'FAILED', errors: [] });
+      expect(await state()).toEqual({
+        state: 'failed',
+        error: 'WhatsApp could not deliver it',
+      });
+
+      statusesDown = true;
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      expect(await state()).toEqual({ state: 'sent', error: null });
     });
   });
 
