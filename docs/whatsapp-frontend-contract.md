@@ -419,6 +419,58 @@ Things to know:
 
 ---
 
+## 9. AI agent
+
+Intent: how the AI answers customers of this number. It has four parts: how it talks
+(`instructions`), what it knows (articles, plus the short business details of
+`/ai-reply` and shared sheets), its `skills` (steps for one kind of chat, opened only
+when they fit), and its `actions` (what it may do besides answering).
+
+| Route | Intent |
+|---|---|
+| `GET /whatsapp/:accountId/ai-agent` | everything for the page, with `limits` and `skill_presets` |
+| `PUT /whatsapp/:accountId/ai-agent` | save `{ "agent": {...} }`, turn the AI on or off with `{ "enabled": true }`, or both. Returns what GET does |
+| `POST /whatsapp/:accountId/ai-agent/articles` | add `{ "title", "text" }` |
+| `GET` / `PUT` / `DELETE /whatsapp/:accountId/ai-agent/articles/:id` | one article. Only this GET has the `text` |
+| `POST /whatsapp/:accountId/ai-agent/test` | a pretend chat. Nothing is saved or sent |
+| `GET /whatsapp/:accountId/ai-agent/chats` | chats given to a person and saved customer details |
+| `POST /whatsapp/:accountId/ai-agent/chats/:customerPhone/resume` | give a chat back to the AI |
+
+```jsonc
+// agent, in GET and PUT. `saved: false` in GET: these are the defaults
+{ "name": "Riya",
+  "instructions": "Be warm, use ji.",
+  "skills": [{ "id": "…",                 // leave out for a new skill
+               "name": "Return or exchange",
+               "when": "The customer wants to return something",  // the AI decides by this
+               "steps": "1. Ask for the order number…", "on": true }],
+  "actions": {
+    "hand_over": { "on": true, "when": "", "pause_hours": 12 },   // 1 to 72
+    "save_details": { "on": true, "when": "",
+                      "fields": [{ "key": "city", "label": "City", "about": "" }] },  // key: from the backend, send it back
+    "products": { "on": true, "when": "" } } }                    // needs a Shopify store (`has_store`)
+
+// POST /test: the chat so far, ending with the customer. `agent` (optional): the settings on the screen, not saved yet
+{ "messages": [{ "from": "customer", "text": "Return karna hai" }], "agent": {…} }
+// → 200. `did`: what it used, in order
+{ "success": true, "reply": "Order number bata dijiye?", "products": [],
+  "did": [{ "action": "open_skill", "name": "Return or exchange" }] }
+
+// GET /chats → waiting ones first. Times in unix seconds
+{ "success": true, "chats": [{ "customer_phone": "919876543210", "name": "Priya", "waiting": true,
+  "paused_until": 1797700000, "last_message_at": 1797690000,
+  "hand_over": { "reason": "Return", "summary": "Wants to return #1042…", "at": 1797690000 },
+  "details": [{ "key": "city", "label": "City", "value": "Jaipur" }] }] }
+```
+
+- `did` actions: `search_knowledge` (`words`), `open_skill` (`name`), `hand_over` (`reason`, `summary`),
+  `save_details` (`details`), `search_products` (`words`), `send_products` (`products`). Ignore ones you don't know.
+- While a chat is `waiting`, the AI is quiet in it, until `paused_until` or `resume`.
+- Disconnecting the number deletes its agent and articles.
+- Errors: `400` with a `message` to show as it is · `404` no such article or chat · `502` the AI could not answer a test.
+
+---
+
 ## Error shape
 
 | Status | Meaning |
