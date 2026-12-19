@@ -58,7 +58,8 @@ class SheetsTest(unittest.TestCase):
     def setUp(self):
         self.table = FakeTable()
         sheets._rows_cache.clear()
-        for target, value in (("_chatbot_items", self.table.query), ("get_chatbot_rows", self.table.rows)):
+        for target, value in (("_chatbot_items", self.table.query), ("get_chatbot_rows", self.table.rows),
+                              ("get_ai_agent", lambda pnid: (None, [])), ("get_conversation", lambda *_: {})):
             patch = mock.patch.object(db, target, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -242,9 +243,9 @@ class Reply(SheetsTest):
 
     def test_the_ai_has_to_answer_after_a_few_searches(self):
         self.table.products(OpenSheets.MANY)
-        calls = [self.call("a")] * settings.SHEET_SEARCHES
+        calls = [self.call("a")] * settings.AI_TOOL_ROUNDS
         _, asked = self.reply(*calls, {"content": "Team batayegi"})
-        self.assertEqual([a["tool_choice"] for a in asked], ["auto"] * settings.SHEET_SEARCHES + ["none"])
+        self.assertEqual([a["tool_choice"] for a in asked], ["auto"] * settings.AI_TOOL_ROUNDS + ["none"])
 
 
 if __name__ == "__main__":

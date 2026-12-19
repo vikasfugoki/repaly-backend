@@ -10,13 +10,13 @@ import json
 import logging
 import re
 import time
-import unicodedata
 from datetime import datetime
 
 import chat_log
 import db
 import settings
 from helpers import log
+from text_search import best, fold, words_of
 
 _rows_cache: dict[tuple[str, str], tuple[str, list[list[str]]]] = {}  # (pnid, sheet id) -> (version, rows)
 
@@ -194,8 +194,8 @@ def _search(searchable: dict[str, dict], wanted: dict) -> str:
             return f"There is no such number_column. Columns: {', '.join(sheet['columns'])}"
         rows = [row for row in rows if _between(_number(row[at]), low, high)]
 
-    words = _words(str(wanted.get("words") or ""))
-    found, unknown = _best(rows, words) if words else (rows, [])
+    words = words_of(str(wanted.get("words") or ""))
+    found, unknown = best(rows, words) if words else (rows, [])
     if not found:  # with some names from the sheet, so the AI sees how they are written and can search again
         names = list(dict.fromkeys(row[0] for row in sheet["rows"] if row[0]))
         some = ", ".join(names[:: max(1, len(names) // 15)][:15])
@@ -211,8 +211,8 @@ def _search(searchable: dict[str, dict], wanted: dict) -> str:
 
 
 def _column(sheet: dict, name: str | None) -> int | None:
-    wanted = _fold(name or "")
-    return next((i for i, column in enumerate(sheet["columns"]) if _fold(column) == wanted), None)
+    wanted = fold(name or "")
+    return next((i for i, column in enumerate(sheet["columns"]) if fold(column) == wanted), None)
 
 
 def _number(cell: str) -> float | None:  # "₹1,299.00" -> 1299.0; "10-20" or "" -> None
@@ -226,33 +226,3 @@ def _limit(value: object) -> float | None:  # the AI also writes "500" or "₹50
 
 def _between(number: float | None, low: float | None, high: float | None) -> bool:
     return number is not None and (low is None or number >= low) and (high is None or number <= high)
-
-
-def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold().strip()
-
-
-def _words(text: str) -> list[str]:
-    # \w alone would cut Hindi words at their vowel signs
-    return list(dict.fromkeys(re.findall(r"[^\W_]+(?:[\u0300-\u036f\u0900-\u0dff]+[^\W_]*)*", _fold(text))))
-
-
-def _best(rows: list[list[str]], words: list[str]) -> tuple[list[list[str]], list[str]]:
-    # (rows with the most of the words, best first; words no row has). A part of a word counts only when no row has the
-    # whole word ("ring" is not "earrings"). A word few rows have counts more than one that many have
-    texts = [_fold(" ".join(row)) for row in rows]
-    matched, scores, unknown = [0] * len(rows), [0.0] * len(rows), []
-    for word in words:
-        stem = word[:-1] if len(word) > 3 and word.endswith("s") else word  # earrings -> earring
-        whole = re.compile(rf"(?<!\w){re.escape(stem)}s?(?!\w)")
-        hits = [i for i, text in enumerate(texts) if stem in text]
-        hits = [i for i in hits if whole.search(texts[i])] or hits
-        if not hits:
-            unknown.append(word)
-        for i in hits:
-            matched[i] += 1
-            scores[i] += len(rows) / len(hits)
-    most = max(matched, default=0)
-    order = sorted((i for i in range(len(rows)) if matched[i] and matched[i] >= (most + 1) // 2),
-                   key=lambda i: (-matched[i], -scores[i], i))
-    return [rows[i] for i in order], unknown

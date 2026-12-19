@@ -7,6 +7,7 @@ import logging
 from decimal import Decimal
 from typing import Any
 
+import ai_reply
 import db
 import settings
 from handlers import HANDLERS
@@ -51,6 +52,8 @@ def superseded_messages(records: list[dict]) -> set[str]:
 
 # Lambda entry point: processes records in order; on the first failure the rest of the batch is sent back
 def lambda_handler(event: dict, context: Any) -> dict:
+    if event.get("source") == "repaly.ai_agent_test":  # repaly-backend: the test chat of the dashboard, no queue
+        return ai_reply.try_out(event)
     records = event.get("Records", [])
     failures: list[dict] = []
     superseded = superseded_messages(records)

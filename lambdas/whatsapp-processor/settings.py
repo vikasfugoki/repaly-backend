@@ -15,6 +15,8 @@ SHOPIFY_CONNECTIONS_TABLE = os.environ.get("SHOPIFY_CONNECTIONS_TABLE",         
                                            "whatsapp_shopify_connection_repository")  # store, written by
                                                                                   # repaly-backend: shopify_domain,
                                                                                   # access_token, token_status
+AI_AGENTS_TABLE = os.environ.get("AI_AGENTS_TABLE", "whatsapp_ai_agents")         # the agent of each number and what it
+                                                                                  # knows, written by repaly-backend
 CHATBOT_SHEETS_TABLE = os.environ.get("CHATBOT_SHEETS_TABLE", "whatsapp_chatbot_sheets")  # sheets shared with the
                                                                                   # AI, written by repaly-backend
 
@@ -23,9 +25,9 @@ CHANNELS_BY_WABA_INDEX = "by_waba"     # wa_channels: waba_id
 
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "3"))  # after this many failed tries, stop all processing
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()  # INFO | DEBUG
-TIME_GUARD_MS = 90_000                                    # stop picking new records when less than 90 s are left
-                                                          # (one customer message: history query + Shopify + OpenAI,
-                                                          # up to 3 times with sheets, + sending ~85 s)
+TIME_GUARD_MS = 120_000                                   # stop picking new records when less than 120 s are left
+                                                          # (one customer message: history query + Shopify + the AI,
+                                                          # AI_TURN_S at most, + sending ~110 s)
 PREVIEW_CHARS = 200                                       # inbox preview length
 
 # chat history in CloudWatch (chat_log.py)
@@ -44,7 +46,10 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
 OPENAI_TIMEOUT_S = 15                                     # no answer in this time -> no reply for this message
 AI_MAX_HISTORY = 40                                       # only the last 40 chat messages go to the AI (smaller prompt)
 AI_MAX_REPLY_TOKENS = 400
-AI_FIELD_MAX_CHARS = 1000                                 # each seller field (ai_reply map) is cut to this length
+AI_FIELD_MAX_CHARS = 1000                                 # a longer seller field (ai_reply map) is searched instead
+AI_TOOL_ROUNDS = 4                                        # times the AI may use tools before it has to answer
+AI_TURN_S = 45                                            # ... and how long all of that may take
+AI_TEST_TURN_S = 22                                       # the same for a test chat: API Gateway waits 29 s
 OWNER_ACTIVE_MINUTES = int(os.environ.get("OWNER_ACTIVE_MINUTES", "30"))  # owner replied from the phone app this
                                                                           # recently -> AI stays quiet (0 = off)
 GRAPH_API_VERSION = os.environ.get("GRAPH_API_VERSION", "v23.0")
@@ -65,4 +70,11 @@ SHEET_PROMPT_CHARS = 6000                                 # rows put into the pr
 SHEET_ROW_CHARS = 1200                                    # one row in the prompt
 SHEET_RESULTS = 10                                        # rows answered to one search
 SHEET_RESULT_CHARS = 6000
-SHEET_SEARCHES = 2                                        # searches before the AI has to answer
+
+# the seller's AI agent (agent.py, knowledge.py)
+KNOWLEDGE_PROMPT_CHARS = 6000                             # all of it goes into the prompt; more -> search
+KNOWLEDGE_PASSAGE_CHARS = 900
+KNOWLEDGE_RESULTS = 6                                     # passages answered to one search
+KNOWLEDGE_RESULT_CHARS = 5000
+HAND_OVER_HOURS = 12                                      # the AI stays quiet this long after it gave a chat to a person
+PRODUCT_RESULTS = 8                                       # products answered to one search

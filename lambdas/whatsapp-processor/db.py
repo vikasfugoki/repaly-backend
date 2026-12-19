@@ -203,6 +203,26 @@ def set_conversation_name(pnid: str, customer: str, name: str | None) -> bool:
                    upd, "attribute_exists(customer_phone)")
 
 
+def get_conversation(pnid: str, customer: str) -> dict:
+    # what the AI must know of this chat: ai_paused_until (a person has it until then), ai_details. {} = no row yet
+    resp = table(settings.CONVERSATIONS_TABLE).get_item(
+        Key={"phone_number_id": pnid, "customer_phone": customer}, ConsistentRead=True,
+        ProjectionExpression="#p, #d", ExpressionAttributeNames={"#p": "ai_paused_until", "#d": "ai_details"})
+    return resp.get("Item") or {}
+
+
+def hand_over(pnid: str, customer: str, *, reason: str, summary: str, until: int) -> None:
+    # gives the chat to a person: the AI is quiet until then, or until someone resumes it in the dashboard
+    upd = (Update().set("ai_handover", {"reason": reason, "summary": summary, "at": now()})
+           .set("ai_paused_until", until).set("updated_at", now()))
+    _update(settings.CONVERSATIONS_TABLE, {"phone_number_id": pnid, "customer_phone": customer}, upd)
+
+
+def save_customer_details(pnid: str, customer: str, details: dict) -> None:
+    upd = Update().set("ai_details", details).set("updated_at", now())
+    _update(settings.CONVERSATIONS_TABLE, {"phone_number_id": pnid, "customer_phone": customer}, upd)
+
+
 # ---- wa_contacts ----------------------------------------------------------------
 
 def upsert_contact(pnid: str, phone: str, *, full_name: str | None, first_name: str | None,
@@ -287,16 +307,32 @@ def set_channel_event(pnid: str, *, event: str, reason: str | None, initiated_by
     _update(settings.CHANNELS_TABLE, {"phone_number_id": pnid}, upd)
 
 
+# ---- whatsapp_ai_agents --------------------------------------------------------
+# The agent of a number, written by repaly-backend (src/modules/whatsapp/ai-agent). Keys: account_id = phone_number_id,
+# item_key = agent | article#<id>. Only read here.
+
+def get_ai_agent(pnid: str) -> tuple[dict | None, list[dict]]:  # (its settings, what it knows)
+    items = _items_of(settings.AI_AGENTS_TABLE, pnid)
+    config = next((item for item in items if item["item_key"] == "agent"), None)
+    return config, [item for item in items if item["item_key"].startswith("article#")]
+
+
 # ---- whatsapp_chatbot_sheets ---------------------------------------------------
 # Sheets shared with the AI, written by repaly-backend (src/modules/whatsapp/sheet-workflows/chatbot-sheet.ts). Keys:
 # account_id = phone_number_id, item_key = sheet#<id> | row#<id>#<phone> | part#<id>#<version>#<number>. Only read here.
 
 def _chatbot_items(pnid: str, prefix: str) -> list[dict]:
+    return _items_of(settings.CHATBOT_SHEETS_TABLE, pnid, prefix)
+
+
+def _items_of(table_name: str, pnid: str, prefix: str | None = None) -> list[dict]:
     from boto3.dynamodb.conditions import Key
+    keys = Key("account_id").eq(pnid)
+    if prefix:
+        keys = keys & Key("item_key").begins_with(prefix)
     items, start = [], {}
     while True:
-        page = table(settings.CHATBOT_SHEETS_TABLE).query(
-            KeyConditionExpression=Key("account_id").eq(pnid) & Key("item_key").begins_with(prefix), **start)
+        page = table(table_name).query(KeyConditionExpression=keys, **start)
         items += page.get("Items", [])
         if not page.get("LastEvaluatedKey"):
             return items

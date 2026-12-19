@@ -77,6 +77,10 @@ import { SheetFetcher } from './modules/whatsapp/sheet-workflows/reading/sheet-f
 import { SheetReader } from './modules/whatsapp/sheet-workflows/reading/sheet-reader.service';
 import { WhatsappSheetWorkflowController } from './modules/whatsapp/sheet-workflows/whatsapp-sheet-workflow.controller';
 import { WhatsappSheetWorkflowService } from './modules/whatsapp/sheet-workflows/whatsapp-sheet-workflow.service';
+import { WhatsappAiAgentRepositoryService } from '@database/dynamodb/repository-services/whatsapp.ai.agent.service';
+import { WhatsappConversationRepositoryService } from '@database/dynamodb/repository-services/whatsapp.conversation.service';
+import { WhatsappAiAgentController } from './modules/whatsapp/ai-agent/whatsapp-ai-agent.controller';
+import { WhatsappAiAgentService } from './modules/whatsapp/ai-agent/whatsapp-ai-agent.service';
 import { FacebookController } from './modules/facebook/facebook.controller';
 import { FacebookAccountService } from './modules/facebook/facebook.service';
 import { FacebookMediaPaginationService } from './modules/facebook/facebook-media-pagination.service';
@@ -109,6 +113,7 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     FacebookController,
     WhatsappController,
     WhatsappSheetWorkflowController,
+    WhatsappAiAgentController,
     AIController,
     ShopifyAuthController
   ],
@@ -178,6 +183,9 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     SheetFetcher,
     SheetReader,
     WhatsappSheetWorkflowService,
+    WhatsappAiAgentRepositoryService,
+    WhatsappConversationRepositoryService,
+    WhatsappAiAgentService,
     InstagramAccountLinkingRepositoryService,
     FacebookAccountLinkingRepositoryService,
     InstagramCommentAnalyticsRepositoryService,

@@ -1,5 +1,6 @@
-# Products from the seller's own Shopify store, found by product code (the variant's SKU).
-# Three steps, used by ai_reply.py: codes_in(text) -> find(store, codes) -> message(product).
+# Products from the seller's own Shopify store, found by product code (the variant's SKU) or by words.
+# By code, in ai_reply.py: codes_in(text) -> find(store, codes) -> message(product).
+# By words, when the AI agent looks something up (agent.py): search(store, words) -> one_line(product), message(product).
 # Only an exact SKU match counts ("RS101" never finds RS1010 or RS101-S); upper/lower case doesn't matter.
 # No DynamoDB and no WhatsApp calls here.
 
@@ -33,6 +34,23 @@ query ProductsByCode($q: String!) {
         onlineStoreUrl
         featuredImage { url(transform: {maxWidth: 800, preferredContentType: JPG}) }
       }
+    }
+  }
+}"""
+
+
+_SEARCH = """
+query ProductsByWords($q: String!) {
+  shop { currencyCode }
+  products(first: 25, query: $q) {
+    nodes {
+      id
+      title
+      status
+      onlineStoreUrl
+      description(truncateAt: 200)
+      featuredImage { url(transform: {maxWidth: 800, preferredContentType: JPG}) }
+      variants(first: 50) { nodes { sku price availableForSale } }
     }
   }
 }"""
@@ -76,7 +94,7 @@ def _is_link(word: str) -> bool:  # https://..., www..., mystore.com/..., an e-m
 def find(store: dict, codes: list[str]) -> list[dict]:
     # ACTIVE products whose SKU is exactly one of the codes, one entry per product (all its sizes together).
     # Raises TokenExpired when the store must be connected again, any other error when Shopify can't answer now
-    data = _ask_shopify(store, " OR ".join(f'sku:"{code}"' for code in codes))
+    data = _ask_shopify(store, _QUERY, " OR ".join(f'sku:"{code}"' for code in codes))
     products: dict[str, dict] = {}
     for code in codes:
         for variant in data["productVariants"]["nodes"]:
@@ -94,9 +112,39 @@ def find(store: dict, codes: list[str]) -> list[dict]:
     return list(products.values())
 
 
-def _ask_shopify(store: dict, search: str) -> dict:
+def search(store: dict, words: list[str], *, at_most: Decimal | None = None) -> list[dict]:
+    # ACTIVE products that fit the words, those in stock first. Products with all the words; none -> with any of them.
+    # words come from text_search.words_of (letters and digits only), so they can't be Shopify search operators
+    words = [word for word in words if word not in ("and", "or", "not")][:6]
+    for how in (" ", " OR ") if len(words) > 1 else (" ",):
+        wanted = f"({how.join(words)}) status:active" if words else "status:active"
+        data = _ask_shopify(store, _SEARCH, wanted)
+        products = []
+        for node in data["products"]["nodes"]:
+            variants = node["variants"]["nodes"]
+            prices = [Decimal(v["price"]) for v in variants]
+            if node.get("status") != "ACTIVE" or not prices or (at_most is not None and min(prices) > at_most):
+                continue
+            products.append({
+                "id": node["id"], "title": node["title"], "url": node.get("onlineStoreUrl"),
+                "image": (node.get("featuredImage") or {}).get("url"), "about": node.get("description") or "",
+                "codes": list(dict.fromkeys(v["sku"].strip() for v in variants if (v.get("sku") or "").strip()))[:3],
+                "currency": data["shop"]["currencyCode"], "prices": prices,
+                "in_stock": any(v.get("availableForSale") for v in variants)})
+        if products:
+            return sorted(products, key=lambda p: not p["in_stock"])[: settings.PRODUCT_RESULTS]
+    return []
+
+
+def one_line(product: dict) -> str:  # for the AI
+    parts = [product["title"], _price(product), "in stock" if product["in_stock"] else "out of stock",
+             " ".join(product["about"].split())]
+    return " | ".join(filter(None, parts))
+
+
+def _ask_shopify(store: dict, query: str, wanted: str) -> dict:
     url = f"https://{store['shopify_domain']}/admin/api/{settings.SHOPIFY_API_VERSION}/graphql.json"
-    req = urllib.request.Request(url, data=json.dumps({"query": _QUERY, "variables": {"q": search}}).encode(),
+    req = urllib.request.Request(url, data=json.dumps({"query": query, "variables": {"q": wanted}}).encode(),
                                  method="POST", headers={"X-Shopify-Access-Token": store["access_token"],
                                                          "Content-Type": "application/json"})
     try:
@@ -136,12 +184,15 @@ def plain_text(product: dict) -> str:
 
 def _details(product: dict, *, bold: bool) -> str:
     title = product["title"].replace("*", "").strip()
+    code = f"Code: {', '.join(product['codes'])}" if product["codes"] else None
+    return "\n".join(filter(None, [f"*{title}*" if bold else title, code, _price(product),
+                                   IN_STOCK if product["in_stock"] else OUT_OF_STOCK]))
+
+
+def _price(product: dict) -> str:
     low, high = min(product["prices"]), max(product["prices"])
     price = _money(low, product["currency"])
-    if high != low:  # sizes with different prices
-        price += f" - {_money(high, product['currency'])}"
-    return "\n".join([f"*{title}*" if bold else title, f"Code: {', '.join(product['codes'])}", price,
-                      IN_STOCK if product["in_stock"] else OUT_OF_STOCK])
+    return price if high == low else f"{price} - {_money(high, product['currency'])}"  # sizes with different prices
 
 
 def _money(amount: Decimal, currency: str) -> str:  # 1999.00 INR -> "₹1,999", 125000 INR -> "₹1,25,000"
