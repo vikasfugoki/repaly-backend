@@ -1,11 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import { BatchWriteCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { QueryCommand } from '@aws-sdk/lib-dynamodb';
 import type { KnownRow } from 'src/modules/whatsapp/sheet-workflows/row-changes';
+import { writeAll } from '../batch-write';
 import { DynamoDBService } from '../dynamodb.service';
-
-const BATCH = 25;
-const BATCHES_AT_ONCE = 8;
-const RETRIES = 5;
 
 export interface RowState extends KnownRow {
   row_key: string;
@@ -13,7 +10,8 @@ export interface RowState extends KnownRow {
 
 /**
  * Each row of a followed sheet as it was at the last read, to tell at the next
- * one whether it is new or its status changed. Only the status is kept.
+ * one whether it is new or what a rule looks at changed. Only the status is
+ * kept, and a mark of the value of each column a rule watches.
  *   - `workflow_id` (partition key)
  *   - `row_key` (sort key) = the row's value in the key column
  */
@@ -42,6 +40,7 @@ export class WhatsappSheetWorkflowRowRepositoryService {
         rows.set(item.row_key, {
           status: item.status_value ?? '',
           version: item.version ?? 1,
+          ...(item.marks ? { marks: item.marks } : {}),
         });
       }
       ExclusiveStartKey = response.LastEvaluatedKey;
@@ -50,8 +49,10 @@ export class WhatsappSheetWorkflowRowRepositoryService {
   }
 
   async putMany(workflow_id: string, rows: RowState[], changed_at: string) {
-    await this.writeAll(
-      rows.map(({ row_key, status, version }) => ({
+    await writeAll(
+      this.client,
+      this.tableName,
+      rows.map(({ row_key, status, version, marks }) => ({
         PutRequest: {
           Item: {
             workflow_id,
@@ -59,6 +60,7 @@ export class WhatsappSheetWorkflowRowRepositoryService {
             status_value: status,
             version,
             changed_at,
+            ...(marks && Object.keys(marks).length > 0 ? { marks } : {}),
           },
         },
       })),
@@ -77,44 +79,13 @@ export class WhatsappSheetWorkflowRowRepositoryService {
       }),
     );
     const keys = (response.Items ?? []).map((item) => item.row_key as string);
-    await this.writeAll(
+    await writeAll(
+      this.client,
+      this.tableName,
       keys.map((row_key) => ({
         DeleteRequest: { Key: { workflow_id, row_key } },
       })),
     );
     return keys.length;
-  }
-
-  /** Batches of 25, a few at once. What DynamoDB hands back unprocessed is sent again. */
-  private async writeAll(requests: Record<string, any>[]) {
-    const batches: Record<string, any>[][] = [];
-    for (let from = 0; from < requests.length; from += BATCH) {
-      batches.push(requests.slice(from, from + BATCH));
-    }
-    for (let from = 0; from < batches.length; from += BATCHES_AT_ONCE) {
-      await Promise.all(
-        batches
-          .slice(from, from + BATCHES_AT_ONCE)
-          .map((batch) => this.writeBatch(batch)),
-      );
-    }
-  }
-
-  private async writeBatch(batch: Record<string, any>[]) {
-    let left = batch;
-    for (let attempt = 0; left.length > 0; attempt++) {
-      if (attempt > RETRIES) {
-        throw new Error(
-          `DynamoDB did not take ${left.length} rows of ${this.tableName}`,
-        );
-      }
-      if (attempt > 0) {
-        await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
-      }
-      const response = await this.client.send(
-        new BatchWriteCommand({ RequestItems: { [this.tableName]: left } }),
-      );
-      left = response.UnprocessedItems?.[this.tableName] ?? [];
-    }
   }
 }

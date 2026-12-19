@@ -19,9 +19,10 @@ import {
 } from './whatsapp-sheet-workflow.service';
 
 /**
- * Order updates from a sheet: a WhatsApp number follows a spreadsheet by its
- * public link and sends a template when a row's status changes. `:accountId`
- * is the WhatsApp phone_number_id, as in `WhatsappController`.
+ * A WhatsApp number follows a spreadsheet by its public link: it sends a
+ * template when something happens to a row, and its AI chatbot can answer from
+ * the sheet. `:accountId` is the WhatsApp phone_number_id, as in
+ * `WhatsappController`.
  */
 @ApiTags('WhatsApp Sheet Workflows')
 @Controller('whatsapp')
@@ -79,7 +80,7 @@ export class WhatsappSheetWorkflowController {
     }
   }
 
-  /** Changes what is sent: rules, columns, pace, paused. The link and the key column cannot change. */
+  /** Changes what is sent: rules, columns, pace, paused. The link cannot change, nor a key column that is set. */
   @WhatsappResourceType('account')
   @Put(':accountId/sheet-workflows/:workflowId')
   async update(
@@ -134,12 +135,35 @@ export class WhatsappSheetWorkflowController {
   async test(
     @Param('accountId') accountId: string,
     @Param('workflowId') workflowId: string,
-    @Body() body: { row?: Record<string, string>; rowKey?: string },
+    @Body()
+    body: { row?: Record<string, string>; rowKey?: string; ruleId?: string },
   ) {
     try {
       return await this.workflowService.test(accountId, workflowId, body);
     } catch (error) {
       throw toWhatsappHttpException(error, 'Failed to test the sheet workflow');
+    }
+  }
+
+  /** What the AI chatbot has of the sheet, for one customer (`phone`) or for everyone. */
+  @WhatsappResourceType('account')
+  @Get(':accountId/sheet-workflows/:workflowId/chatbot')
+  async chatbotView(
+    @Param('accountId') accountId: string,
+    @Param('workflowId') workflowId: string,
+    @Query() query: { phone?: string },
+  ) {
+    try {
+      return await this.workflowService.chatbotView(
+        accountId,
+        workflowId,
+        query,
+      );
+    } catch (error) {
+      throw toWhatsappHttpException(
+        error,
+        'Failed to get what the chatbot has of the sheet',
+      );
     }
   }
 

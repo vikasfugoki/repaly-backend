@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # What the WhatsApp sheet workflows need on AWS. Every command is safe to run again.
 #
-#   ./scripts/aws/whatsapp-sheet-workflows.sh tables                  create the three DynamoDB tables
+#   ./scripts/aws/whatsapp-sheet-workflows.sh tables                  create the four DynamoDB tables
+#   ./scripts/aws/whatsapp-sheet-workflows.sh chatbot <function>      let that Lambda (whatsapp_processor) read the sheets shared with the chatbot
 #   ./scripts/aws/whatsapp-sheet-workflows.sh schedule <function>     run the job every 5 minutes on that backend Lambda
 #   ./scripts/aws/whatsapp-sheet-workflows.sh unschedule <function>   stop running it
 #   ./scripts/aws/whatsapp-sheet-workflows.sh status                  show what exists
 #
 # Order: `tables` first, then deploy the backend, then `schedule`. The schedule must
 # not be on before the deployed backend knows the job: the old code would take the
-# event for an HTTP request and fail every 5 minutes.
+# event for an HTTP request and fail every 5 minutes. `chatbot` can run any time after
+# `tables`; until then the chatbot answers without the sheets.
 #
 # Only one backend Lambda should have the schedule, as they share the tables.
 set -euo pipefail
@@ -21,6 +23,8 @@ EVENT='{"source":"repaly.schedule","job":"whatsapp-sheet-workflows"}'
 WORKFLOWS="whatsapp_sheet_workflows"
 ROWS="whatsapp_sheet_workflow_rows"
 SENDS="whatsapp_sheet_workflow_sends"
+CHATBOT="whatsapp_chatbot_sheets"
+CHATBOT_POLICY="read-whatsapp-chatbot-sheets"
 
 dynamodb() { aws dynamodb --region "$REGION" "$@"; }
 
@@ -71,6 +75,10 @@ tables() {
       "Projection": {"ProjectionType": "ALL"}
     }]'
 
+  create "$CHATBOT" \
+    --attribute-definitions AttributeName=account_id,AttributeType=S AttributeName=item_key,AttributeType=S \
+    --key-schema AttributeName=account_id,KeyType=HASH AttributeName=item_key,KeyType=RANGE
+
   # Sends are kept 90 days: DynamoDB deletes them after `expires_at`.
   local ttl
   ttl=$(dynamodb describe-time-to-live --table-name "$SENDS" \
@@ -110,6 +118,18 @@ schedule() {
   echo "$RULE: every 5 minutes on $name"
 }
 
+# Reading only, and only that table.
+chatbot() {
+  local name="${1:?Give the chatbot Lambda: chatbot <function>}"
+  local role table
+  role=$(aws lambda get-function-configuration --region "$REGION" --function-name "$name" \
+    --query 'Role' --output text)
+  table=$(dynamodb describe-table --table-name "$CHATBOT" --query 'Table.TableArn' --output text)
+  aws iam put-role-policy --role-name "${role##*/}" --policy-name "$CHATBOT_POLICY" \
+    --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"dynamodb:Query\",\"dynamodb:BatchGetItem\"],\"Resource\":\"$table\"}]}"
+  echo "${role##*/}: may read $CHATBOT"
+}
+
 unschedule() {
   local name="${1:?Give the backend Lambda: unschedule <function>}"
   aws events remove-targets --region "$REGION" --rule "$RULE" --ids backend >/dev/null 2>&1 || true
@@ -120,7 +140,7 @@ unschedule() {
 }
 
 status() {
-  for table in "$WORKFLOWS" "$ROWS" "$SENDS"; do
+  for table in "$WORKFLOWS" "$ROWS" "$SENDS" "$CHATBOT"; do
     if exists "$table"; then
       echo "$table: $(dynamodb describe-table --table-name "$table" \
         --query 'Table.[TableStatus,ItemCount]' --output text | tr '\t' ' ') items"
@@ -139,9 +159,10 @@ case "${1:-}" in
   tables) tables ;;
   schedule) schedule "${2:-}" ;;
   unschedule) unschedule "${2:-}" ;;
+  chatbot) chatbot "${2:-}" ;;
   status) status ;;
   *)
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

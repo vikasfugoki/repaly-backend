@@ -5,6 +5,7 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
+import { scheduledKey } from '../../../../modules/whatsapp/sheet-workflows/workflow-sends';
 import type { SheetWorkflowSend } from 'src/modules/whatsapp/sheet-workflows/workflow.types';
 import { DynamoDBService } from '../dynamodb.service';
 
@@ -13,12 +14,19 @@ const BATCH = 25;
 const isConditionFailure = (error: unknown): boolean =>
   (error as Error)?.name === 'ConditionalCheckFailedException';
 
+/** Enough of a scheduled send to decide about it. */
+export type ScheduledSend = Pick<
+  SheetWorkflowSend,
+  'send_id' | 'row_key' | 'rule_id' | 'send_at' | 'created_at'
+>;
+
 /**
- * The messages a sheet workflow made, one per row and status (`SheetWorkflowSend`).
+ * The messages a sheet workflow made, one per row and what happened to it (`SheetWorkflowSend`).
  *   - `workflow_id` (partition key), `send_id` (sort key)
  *   - `created_at_index` (local): a workflow's sends by time, for the log
  *   - `pending_index` (global, on `pending_workflow_id` + `created_at`): only the
- *     sends still waiting, as the attribute is removed once one is taken
+ *     sends still waiting, as the attribute is removed once one is taken. Those
+ *     that wait for a delay are in it under their own key (`scheduledKey`)
  */
 @Injectable()
 export class WhatsappSheetWorkflowSendRepositoryService {
@@ -157,6 +165,77 @@ export class WhatsappSheetWorkflowSendRepositoryService {
         },
       }),
     );
+  }
+
+  /** All that wait for a delay, the oldest first. */
+  async listScheduled(workflow_id: string): Promise<ScheduledSend[]> {
+    const scheduled: ScheduledSend[] = [];
+    let ExclusiveStartKey: Record<string, any> | undefined;
+    do {
+      const response = await this.client.send(
+        new QueryCommand({
+          TableName: this.tableName,
+          IndexName: 'pending_index',
+          KeyConditionExpression: 'pending_workflow_id = :scheduled',
+          ExpressionAttributeValues: {
+            ':scheduled': scheduledKey(workflow_id),
+          },
+          ProjectionExpression:
+            'send_id, row_key, rule_id, send_at, created_at',
+          ExclusiveStartKey,
+        }),
+      );
+      scheduled.push(...((response.Items ?? []) as ScheduledSend[]));
+      ExclusiveStartKey = response.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return scheduled;
+  }
+
+  /**
+   * Ends the wait of a scheduled send: it goes out (`pending`) with what the
+   * row says now, or it does not (`failed`, `cancelled`). False when it no
+   * longer waited.
+   */
+  async endWait(
+    workflow_id: string,
+    send_id: string,
+    values: Partial<SheetWorkflowSend> & {
+      state: 'pending' | 'failed' | 'cancelled';
+    },
+  ): Promise<boolean> {
+    const entries = Object.entries(values);
+    const waits = values.state === 'pending';
+    try {
+      await this.client.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { workflow_id, send_id },
+          UpdateExpression:
+            `SET ${entries.map((_, index) => `#n${index} = :v${index}`).join(', ')}` +
+            (waits
+              ? ', pending_workflow_id = :workflow_id'
+              : ' REMOVE pending_workflow_id'),
+          ConditionExpression: '#state = :scheduled',
+          ExpressionAttributeNames: {
+            '#state': 'state',
+            ...Object.fromEntries(
+              entries.map(([name], index) => [`#n${index}`, name]),
+            ),
+          },
+          ExpressionAttributeValues: {
+            ':scheduled': 'scheduled',
+            ...(waits ? { ':workflow_id': workflow_id } : {}),
+            ...Object.fromEntries(
+              entries.map(([, value], index) => [`:v${index}`, value]),
+            ),
+          },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (isConditionFailure(error)) return false;
+      throw error;
+    }
   }
 
   /** Deletes up to `limit` sends of a workflow. Returns how many it found. */
