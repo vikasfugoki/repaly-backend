@@ -285,3 +285,41 @@ def set_channel_event(pnid: str, *, event: str, reason: str | None, initiated_by
            .set("last_event_initiated_by", initiated_by).set("last_event_at", at)
            .set("state", state).set("updated_at", now()))
     _update(settings.CHANNELS_TABLE, {"phone_number_id": pnid}, upd)
+
+
+# ---- whatsapp_chatbot_sheets ---------------------------------------------------
+# Sheets shared with the AI, written by repaly-backend (src/modules/whatsapp/sheet-workflows/chatbot-sheet.ts). Keys:
+# account_id = phone_number_id, item_key = sheet#<id> | row#<id>#<phone> | part#<id>#<version>#<number>. Only read here.
+
+def _chatbot_items(pnid: str, prefix: str) -> list[dict]:
+    from boto3.dynamodb.conditions import Key
+    items, start = [], {}
+    while True:
+        page = table(settings.CHATBOT_SHEETS_TABLE).query(
+            KeyConditionExpression=Key("account_id").eq(pnid) & Key("item_key").begins_with(prefix), **start)
+        items += page.get("Items", [])
+        if not page.get("LastEvaluatedKey"):
+            return items
+        start = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
+
+
+def get_chatbot_sheets(pnid: str) -> list[dict]:  # what is shared: name, columns, with whom
+    return _chatbot_items(pnid, "sheet#")
+
+
+def get_chatbot_parts(pnid: str, prefix: str) -> list[str]:  # the rows of one sheet for everyone, in order
+    return [item["data"] for item in _chatbot_items(pnid, prefix)]
+
+
+def get_chatbot_rows(pnid: str, keys: list[str]) -> dict[str, str]:  # item_key -> rows, for one customer's own rows
+    if not keys:
+        return {}
+    name = settings.CHATBOT_SHEETS_TABLE
+    found, left = {}, {name: {"Keys": [{"account_id": pnid, "item_key": key} for key in keys]}}
+    for _ in range(3):  # DynamoDB may hand some keys back
+        page = resource().batch_get_item(RequestItems=left)
+        found |= {item["item_key"]: item["data"] for item in page["Responses"].get(name, [])}
+        left = page.get("UnprocessedKeys")
+        if not left:
+            return found
+    raise RuntimeError("DynamoDB did not return all rows")

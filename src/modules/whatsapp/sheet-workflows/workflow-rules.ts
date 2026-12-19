@@ -16,33 +16,36 @@ function badRequest(message: string) {
 export const foldStatus = (status: string): string =>
   status.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 
-export const findRule = (
-  rules: SheetWorkflowRule[],
-  status: string,
-): SheetWorkflowRule | undefined => {
-  const wanted = foldStatus(status);
-  return wanted
-    ? rules.find((rule) => foldStatus(rule.status) === wanted)
-    : undefined;
-};
-
+/** The header or button of a template that has to be filled for each message. */
 export interface WorkflowTemplate {
   bodyText: string;
-  hasPhotoHeader: boolean;
   /** In the order Meta wants the values: 1, 2, 3 or as they appear for named ones. */
   variableNames: string[];
   named: boolean;
+  /** Null when the header is the same in every message, or there is none. */
+  header: { type: 'text' | 'image'; name: string | null } | null;
+  buttons: { index: number; kind: 'url' | 'copy_code'; base: string }[];
 }
 
+const namesIn = (text: string): string[] => [
+  ...new Set([...text.matchAll(TEMPLATE_VARIABLE)].map((match) => match[1])),
+];
+
+const typeOf = (component: any): string =>
+  String(component?.type).toUpperCase();
+
 /**
- * Checks that a workflow can send this template. Any number of variables in the
- * body is fine; a text or photo header too. Variables in the header or the
- * buttons, and video or document headers, are not supported.
+ * What a workflow has to fill in this template: the variables of its body, a
+ * variable or a photo in its header, and the variable part of its buttons.
+ * Throws for a template it cannot send.
  */
 export function readWorkflowTemplate(template: any): WorkflowTemplate {
   const components: any[] = template?.components ?? [];
-  const isBody = (c: any) => String(c?.type).toUpperCase() === 'BODY';
-  const bodyText: string = components.find(isBody)?.text ?? '';
+  const find = (type: string) => components.find((c) => typeOf(c) === type);
+  const bodyText: string = find('BODY')?.text ?? '';
+
+  const carousel = find('CAROUSEL');
+  if (carousel) throw badRequest('Carousel templates are not supported.');
 
   const headerFormat = getHeaderFormat(template);
   if (headerFormat && headerFormat !== 'TEXT' && headerFormat !== 'IMAGE') {
@@ -50,23 +53,37 @@ export function readWorkflowTemplate(template: any): WorkflowTemplate {
       `Templates with ${headerFormat.toLowerCase()} headers are not supported.`,
     );
   }
-  if (JSON.stringify(components.filter((c) => !isBody(c))).includes('{{')) {
-    throw badRequest(
-      'Variables are only supported in the template body, not in the header or buttons.',
-    );
-  }
+  const [headerName] = namesIn(find('HEADER')?.text ?? '');
 
-  const names = [
-    ...new Set(
-      [...bodyText.matchAll(TEMPLATE_VARIABLE)].map((match) => match[1]),
-    ),
-  ];
+  const buttons: WorkflowTemplate['buttons'] = [];
+  const allButtons: any[] = find('BUTTONS')?.buttons ?? [];
+  allButtons.forEach((button, index) => {
+    const url = String(button?.url ?? '');
+    const at = url.indexOf('{{');
+    if (typeOf(button) === 'COPY_CODE') {
+      buttons.push({ index, kind: 'copy_code', base: '' });
+    } else if (typeOf(button) === 'URL' && at >= 0) {
+      buttons.push({ index, kind: 'url', base: url.slice(0, at) });
+    } else if (JSON.stringify(button).includes('{{')) {
+      throw badRequest(
+        `The button "${button?.text ?? index + 1}" has a variable that is not supported.`,
+      );
+    }
+  });
+
+  const names = namesIn(bodyText);
   const named = names.some((name) => !/^\d+$/.test(name));
   return {
     bodyText,
-    hasPhotoHeader: headerFormat === 'IMAGE',
     variableNames: named ? names : names.sort((a, b) => Number(a) - Number(b)),
     named,
+    header:
+      headerFormat === 'IMAGE'
+        ? { type: 'image', name: null }
+        : headerName
+          ? { type: 'text', name: /^\d+$/.test(headerName) ? null : headerName }
+          : null,
+    buttons,
   };
 }
 
@@ -112,29 +129,49 @@ const cleanParameter = (text: string): string =>
 
 export interface BuiltMessage {
   components: any[];
-  /** By variable name, as sent. */
+  /** Of the body, by variable name, as sent. */
   values: Record<string, string>;
-  /** Variables that came out empty for this row. Meta refuses the message then. */
+  /** Variables of the body that came out empty for this row. */
   empty: string[];
+  /** Why Meta would refuse the message for this row; null when nothing is wrong. */
+  problem: string | null;
 }
 
 /** The `components` of the template message for one row. */
 export function buildMessage(
-  rule: SheetWorkflowRule,
+  rule: Pick<SheetWorkflowRule, 'variables' | 'named' | 'header' | 'buttons'>,
   row: Row,
   contactName: string | null,
 ): BuiltMessage {
-  const values: Record<string, string> = {};
-  for (const { name, value } of rule.variables) {
-    values[name] = cleanParameter(fillPlaceholders(value, row, contactName));
-  }
+  const fill = (value: string) =>
+    cleanParameter(fillPlaceholders(value, row, contactName));
+  const missing: string[] = [];
   const components: any[] = [];
-  if (rule.header_media_id) {
+  let problem: string | null = null;
+
+  if (rule.header) {
+    const { type, name, value } = rule.header;
+    const text = fill(value);
+    if (!text) missing.push('the header');
+    else if (type === 'image' && !isHttpsLink(text)) {
+      problem = `The photo in the header needs an https link, not "${text.slice(0, 100)}"`;
+    }
     components.push({
       type: 'header',
-      parameters: [{ type: 'image', image: { id: rule.header_media_id } }],
+      parameters: [
+        type === 'image'
+          ? { type: 'image', image: { link: text } }
+          : { type: 'text', ...(name ? { parameter_name: name } : {}), text },
+      ],
     });
   }
+
+  const values: Record<string, string> = {};
+  for (const { name, value } of rule.variables) values[name] = fill(value);
+  const empty = rule.variables
+    .map(({ name }) => name)
+    .filter((name) => values[name] === '');
+  missing.push(...empty.map((name) => `{{${name}}}`));
   if (rule.variables.length > 0) {
     components.push({
       type: 'body',
@@ -145,13 +182,38 @@ export function buildMessage(
       })),
     });
   }
-  return {
-    components,
-    values,
-    empty: rule.variables
-      .map(({ name }) => name)
-      .filter((name) => values[name] === ''),
-  };
+
+  for (const { index, kind, value, base } of rule.buttons) {
+    let text = fill(value);
+    // The sheet often has the whole link, while the template already has its first part.
+    if (kind === 'url' && base && text.startsWith(base)) {
+      text = text.slice(base.length);
+    }
+    if (!text) missing.push(`button ${index + 1}`);
+    components.push({
+      type: 'button',
+      sub_type: kind,
+      index: String(index),
+      parameters: [
+        kind === 'url'
+          ? { type: 'text', text }
+          : { type: 'coupon_code', coupon_code: text },
+      ],
+    });
+  }
+
+  if (missing.length > 0) {
+    problem = `The row has nothing to fill ${missing.join(', ')} with`;
+  }
+  return { components, values, empty, problem };
+}
+
+function isHttpsLink(text: string): boolean {
+  try {
+    return new URL(text).protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 /** The template's body with the variables filled in, to show before anything is sent. */

@@ -70,6 +70,7 @@ import { WhatsappBroadcastRecipientRepositoryService } from '@database/dynamodb/
 import { WhatsappBroadcastService } from './modules/whatsapp/whatsapp-broadcast.service';
 import { WhatsappSheetWorkflowRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.service';
 import { WhatsappSheetWorkflowRowRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.row.service';
+import { WhatsappChatbotSheetRepositoryService } from '@database/dynamodb/repository-services/whatsapp.chatbot.sheet.service';
 import { WhatsappMessageStatusRepositoryService } from '@database/dynamodb/repository-services/whatsapp.message.status.service';
 import { WhatsappSheetWorkflowSendRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.send.service';
 import { SheetFetcher } from './modules/whatsapp/sheet-workflows/reading/sheet-fetcher';
@@ -173,6 +174,7 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     WhatsappSheetWorkflowRowRepositoryService,
     WhatsappSheetWorkflowSendRepositoryService,
     WhatsappMessageStatusRepositoryService,
+    WhatsappChatbotSheetRepositoryService,
     SheetFetcher,
     SheetReader,
     WhatsappSheetWorkflowService,

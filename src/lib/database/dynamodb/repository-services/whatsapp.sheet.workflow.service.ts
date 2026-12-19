@@ -7,8 +7,21 @@ import {
   ScanCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import type { SheetWorkflow } from 'src/modules/whatsapp/sheet-workflows/workflow.types';
+import { upgradeRule } from '../../../../modules/whatsapp/sheet-workflows/rule-matching';
+import type {
+  SheetWorkflow,
+  StoredSheetWorkflow,
+} from 'src/modules/whatsapp/sheet-workflows/workflow.types';
 import { DynamoDBService } from '../dynamodb.service';
+
+/** A workflow as it is worked with, whenever it was saved. */
+const upgraded = (item: StoredSheetWorkflow): SheetWorkflow => ({
+  ...item,
+  rules: item.rules.map(upgradeRule),
+  send_between: item.send_between ?? null,
+  chatbot: item.chatbot ?? null,
+  chatbot_result: item.chatbot_result ?? null,
+});
 
 /**
  * The sheets WhatsApp numbers follow, one row each (`SheetWorkflow`).
@@ -40,7 +53,7 @@ export class WhatsappSheetWorkflowRepositoryService {
         Key: { account_id, workflow_id },
       }),
     );
-    return response.Item as SheetWorkflow | undefined;
+    return response.Item && upgraded(response.Item as StoredSheetWorkflow);
   }
 
   async listByAccount(account_id: string): Promise<SheetWorkflow[]> {
@@ -55,7 +68,9 @@ export class WhatsappSheetWorkflowRepositoryService {
           ExclusiveStartKey,
         }),
       );
-      workflows.push(...((response.Items ?? []) as SheetWorkflow[]));
+      workflows.push(
+        ...((response.Items ?? []) as StoredSheetWorkflow[]).map(upgraded),
+      );
       ExclusiveStartKey = response.LastEvaluatedKey;
     } while (ExclusiveStartKey);
     return workflows;
@@ -97,7 +112,7 @@ export class WhatsappSheetWorkflowRepositoryService {
         ReturnValues: 'ALL_NEW',
       }),
     );
-    return response.Attributes as SheetWorkflow;
+    return upgraded(response.Attributes as StoredSheetWorkflow);
   }
 
   /**
@@ -118,7 +133,9 @@ export class WhatsappSheetWorkflowRepositoryService {
           ExclusiveStartKey,
         }),
       );
-      workflows.push(...((response.Items ?? []) as SheetWorkflow[]));
+      workflows.push(
+        ...((response.Items ?? []) as StoredSheetWorkflow[]).map(upgraded),
+      );
       ExclusiveStartKey = response.LastEvaluatedKey;
     } while (ExclusiveStartKey);
     return workflows;

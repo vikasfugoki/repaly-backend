@@ -2,12 +2,16 @@ import { describe, expect, it } from '@jest/globals';
 import {
   buildMessage,
   fillPlaceholders,
-  findRule,
   placeholderProblems,
   previewBody,
   readWorkflowTemplate,
 } from './workflow-rules';
 import type { SheetWorkflowRule } from './workflow.types';
+
+type Filled = Pick<
+  SheetWorkflowRule,
+  'variables' | 'named' | 'header' | 'buttons'
+>;
 
 const template = (body: string, others: any[] = []) => ({
   name: 'order_update',
@@ -15,16 +19,14 @@ const template = (body: string, others: any[] = []) => ({
   components: [{ type: 'BODY', text: body }, ...others],
 });
 
-const rule = (changes: Partial<SheetWorkflowRule> = {}): SheetWorkflowRule => ({
-  status: 'Shipped',
-  template_name: 'order_shipped',
-  language: 'en',
+const rule = (changes: Partial<Filled> = {}): Filled => ({
   variables: [
     { name: '1', value: '{{contact.name}}' },
     { name: '2', value: '{{row.Order ID}}' },
   ],
   named: false,
-  header_media_id: null,
+  header: null,
+  buttons: [],
   ...changes,
 });
 
@@ -43,9 +45,10 @@ describe('readWorkflowTemplate', () => {
       ),
     ).toEqual({
       bodyText: 'Order {{2}} for {{1}} is out. Thanks {{ 1 }}! Track: {{10}}',
-      hasPhotoHeader: false,
       variableNames: ['1', '2', '10'],
       named: false,
+      header: null,
+      buttons: [],
     });
   });
 
@@ -57,66 +60,73 @@ describe('readWorkflowTemplate', () => {
     ).toMatchObject({ variableNames: ['customer', 'order_id'], named: true });
   });
 
-  it('takes a text header and plain buttons, and notes a photo header', () => {
-    const buttons = {
-      type: 'BUTTONS',
-      buttons: [{ type: 'URL', url: 'https://acme.com/track' }],
-    };
-
+  it('leaves a header and buttons alone that are the same in every message', () => {
     expect(
       readWorkflowTemplate(
         template('Shipped', [
           { type: 'HEADER', format: 'TEXT', text: 'Order update' },
-          buttons,
+          {
+            type: 'BUTTONS',
+            buttons: [
+              { type: 'QUICK_REPLY', text: 'Thanks' },
+              { type: 'URL', url: 'https://acme.com/track' },
+            ],
+          },
         ]),
       ),
-    ).toMatchObject({ hasPhotoHeader: false, variableNames: [] });
+    ).toMatchObject({ header: null, buttons: [], variableNames: [] });
+  });
+
+  it('asks for a photo, a header variable, and what a button leaves open', () => {
     expect(
       readWorkflowTemplate(
         template('Shipped', [{ type: 'HEADER', format: 'IMAGE' }]),
-      ).hasPhotoHeader,
-    ).toBe(true);
-  });
-
-  it('refuses variables outside the body, and video or document headers', () => {
-    expect(() =>
+      ).header,
+    ).toEqual({ type: 'image', name: null });
+    expect(
       readWorkflowTemplate(
         template('Shipped', [
           { type: 'HEADER', format: 'TEXT', text: 'Order {{1}}' },
         ]),
-      ),
-    ).toThrow(
-      'Variables are only supported in the template body, not in the header or buttons.',
-    );
-    expect(() =>
+      ).header,
+    ).toEqual({ type: 'text', name: null });
+    expect(
+      readWorkflowTemplate(
+        template('Shipped', [
+          { type: 'HEADER', format: 'TEXT', text: 'Order {{order_id}}' },
+        ]),
+      ).header,
+    ).toEqual({ type: 'text', name: 'order_id' });
+    expect(
       readWorkflowTemplate(
         template('Shipped', [
           {
             type: 'BUTTONS',
-            buttons: [{ type: 'URL', url: 'https://acme.com/{{1}}' }],
+            buttons: [
+              { type: 'QUICK_REPLY', text: 'Thanks' },
+              { type: 'URL', url: 'https://acme.com/track/{{1}}' },
+              { type: 'COPY_CODE', example: 'SAVE10' },
+            ],
           },
         ]),
-      ),
-    ).toThrow('Variables are only supported in the template body');
+      ).buttons,
+    ).toEqual([
+      { index: 1, kind: 'url', base: 'https://acme.com/track/' },
+      { index: 2, kind: 'copy_code', base: '' },
+    ]);
+  });
+
+  it('refuses video and document headers, and carousels', () => {
     expect(() =>
       readWorkflowTemplate(
         template('Shipped', [{ type: 'HEADER', format: 'VIDEO' }]),
       ),
     ).toThrow('Templates with video headers are not supported.');
-  });
-});
-
-describe('findRule', () => {
-  const rules = [rule(), rule({ status: 'Out for delivery' })];
-
-  it('finds the rule of a status whatever its case and spacing', () => {
-    expect(findRule(rules, ' shipped ')).toBe(rules[0]);
-    expect(findRule(rules, 'OUT  FOR   DELIVERY')).toBe(rules[1]);
-  });
-
-  it('finds nothing for a status without a rule, or an empty one', () => {
-    expect(findRule(rules, 'Delivered')).toBeUndefined();
-    expect(findRule([rule({ status: '' })], '')).toBeUndefined();
+    expect(() =>
+      readWorkflowTemplate(
+        template('Shipped', [{ type: 'CAROUSEL', cards: [] }]),
+      ),
+    ).toThrow('Carousel templates are not supported.');
   });
 });
 
@@ -173,6 +183,7 @@ describe('buildMessage', () => {
       ],
       values: { '1': 'Ravi Kumar', '2': '#1001' },
       empty: [],
+      problem: null,
     });
   });
 
@@ -197,6 +208,7 @@ describe('buildMessage', () => {
       components: [],
       values: {},
       empty: [],
+      problem: null,
     });
   });
 
@@ -223,6 +235,95 @@ describe('buildMessage', () => {
         null,
       ).values,
     ).toEqual({ '1': '12, MG Road Pune 411001' });
+  });
+});
+
+describe('buildMessage, outside the body', () => {
+  const link = (changes: object = {}) => ({
+    index: 0,
+    kind: 'url' as const,
+    base: 'https://track.acme.com/',
+    value: '{{row.Link}}',
+    ...changes,
+  });
+  const only = (changes: Partial<Filled>) =>
+    rule({ variables: [], ...changes });
+
+  it('fills a photo header from a link in the row', () => {
+    const photo = only({
+      header: { type: 'image', name: null, value: '{{row.Photo}}' },
+    });
+    const built = buildMessage(
+      photo,
+      { Photo: 'https://cdn.acme.com/a.jpg' },
+      null,
+    );
+    expect(built.problem).toBeNull();
+    expect(built.components).toEqual([
+      {
+        type: 'header',
+        parameters: [
+          { type: 'image', image: { link: 'https://cdn.acme.com/a.jpg' } },
+        ],
+      },
+    ]);
+    expect(buildMessage(photo, { Photo: 'a.jpg' }, null).problem).toBe(
+      'The photo in the header needs an https link, not "a.jpg"',
+    );
+    expect(buildMessage(photo, { Photo: '' }, null).problem).toBe(
+      'The row has nothing to fill the header with',
+    );
+  });
+
+  it('fills a header variable, by name when it has one', () => {
+    expect(
+      buildMessage(
+        only({
+          header: { type: 'text', name: 'order_id', value: '{{row.Order ID}}' },
+        }),
+        row,
+        null,
+      ).components,
+    ).toEqual([
+      {
+        type: 'header',
+        parameters: [
+          { type: 'text', parameter_name: 'order_id', text: '#1001' },
+        ],
+      },
+    ]);
+  });
+
+  it('fills the end of a button link, also when the row has the whole link', () => {
+    const sentWith = (Link: string) =>
+      buildMessage(only({ buttons: [link()] }), { Link }, null).components;
+    const expected = [
+      {
+        type: 'button',
+        sub_type: 'url',
+        index: '0',
+        parameters: [{ type: 'text', text: 'AB12' }],
+      },
+    ];
+    expect(sentWith('AB12')).toEqual(expected);
+    expect(sentWith('https://track.acme.com/AB12')).toEqual(expected);
+  });
+
+  it('fills a coupon button, and says which button came out empty', () => {
+    const coupon = only({
+      buttons: [link({ index: 1, kind: 'copy_code', value: '{{row.Code}}' })],
+    });
+    expect(buildMessage(coupon, { Code: 'SAVE10' }, null).components).toEqual([
+      {
+        type: 'button',
+        sub_type: 'copy_code',
+        index: '1',
+        parameters: [{ type: 'coupon_code', coupon_code: 'SAVE10' }],
+      },
+    ]);
+    expect(buildMessage(coupon, {}, null).problem).toBe(
+      'The row has nothing to fill button 2 with',
+    );
   });
 });
 

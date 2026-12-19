@@ -8,12 +8,17 @@ jest.mock('../dynamodb.service', () => ({
   DynamoDBService: class DynamoDBService {},
 }));
 
+import {
+  type ChatbotSheet,
+  chatbotSheetOf,
+} from '../../../../modules/whatsapp/sheet-workflows/chatbot-sheet';
+import { WhatsappChatbotSheetRepositoryService } from './whatsapp.chatbot.sheet.service';
 import { WhatsappSheetWorkflowRowRepositoryService } from './whatsapp.sheet.workflow.row.service';
 import { WhatsappSheetWorkflowSendRepositoryService } from './whatsapp.sheet.workflow.send.service';
 import { WhatsappSheetWorkflowRepositoryService } from './whatsapp.sheet.workflow.service';
 
 /**
- * Runs the three repositories against a real DynamoDB, as their expressions and
+ * Runs the four repositories against a real DynamoDB, as their expressions and
  * indexes can't be checked with a fake. Skipped unless DYNAMODB_LOCAL_URL points
  * at DynamoDB Local with the tables of scripts/aws/whatsapp-sheet-workflows.sh:
  *
@@ -29,6 +34,7 @@ onLocalDynamoDb('sheet workflow repositories, on DynamoDB', () => {
   let workflows: WhatsappSheetWorkflowRepositoryService;
   let rows: WhatsappSheetWorkflowRowRepositoryService;
   let sends: WhatsappSheetWorkflowSendRepositoryService;
+  let chatbots: WhatsappChatbotSheetRepositoryService;
 
   beforeAll(() => {
     const client = DynamoDBDocumentClient.from(
@@ -42,6 +48,7 @@ onLocalDynamoDb('sheet workflow repositories, on DynamoDB', () => {
     workflows = new WhatsappSheetWorkflowRepositoryService(dynamoDbService);
     rows = new WhatsappSheetWorkflowRowRepositoryService(dynamoDbService);
     sends = new WhatsappSheetWorkflowSendRepositoryService(dynamoDbService);
+    chatbots = new WhatsappChatbotSheetRepositoryService(dynamoDbService);
   });
 
   const at = (minutes: number) =>
@@ -60,6 +67,9 @@ onLocalDynamoDb('sheet workflow repositories, on DynamoDB', () => {
       status_column: 'Status',
       rules: [],
       send_for_new_rows: true,
+      send_between: null,
+      chatbot: null,
+      chatbot_result: null,
       check_every_minutes: 15,
       paused: false,
       next_check_at: at(15),
@@ -204,7 +214,55 @@ onLocalDynamoDb('sheet workflow repositories, on DynamoDB', () => {
     });
   });
 
+  it('reads a workflow saved before rules had triggers as one that has them', async () => {
+    const { send_between, chatbot, chatbot_result, ...before } = workflow();
+    const old = {
+      ...before,
+      rules: [
+        {
+          status: 'Delivered',
+          template_name: 'welcome',
+          language: 'en',
+          variables: [],
+          named: false,
+          header_media_id: null,
+        },
+      ],
+    };
+    await workflows.put(old);
+    const expected = {
+      chatbot: null,
+      chatbot_result: null,
+      send_between: null,
+      rules: [{ trigger: { type: 'status', status: 'Delivered' } }],
+    };
+    const { account_id, workflow_id } = old;
+    expect(await workflows.get(account_id, workflow_id)).toMatchObject(
+      expected,
+    );
+    expect(await workflows.listByAccount(account_id)).toMatchObject([expected]);
+    expect(
+      await workflows.update(account_id, workflow_id, { name: 'New' }),
+    ).toMatchObject({ ...expected, name: 'New' });
+  });
+
   describe('rows', () => {
+    it('keeps the marks of watched columns', async () => {
+      const id = randomUUID();
+      await rows.putMany(
+        id,
+        [
+          { row_key: '#1', status: 'Packed', version: 1, marks: { Link: '' } },
+          { row_key: '#2', status: 'Packed', version: 1, marks: {} },
+        ],
+        at(0),
+      );
+      expect(Object.fromEntries(await rows.getAll(id))).toEqual({
+        '#1': { status: 'Packed', version: 1, marks: { Link: '' } },
+        '#2': { status: 'Packed', version: 1 },
+      });
+    });
+
     it('remembers many rows, changes some, and deletes them a page at a time', async () => {
       const id = randomUUID();
       const many = Array.from({ length: 230 }, (_, n) => ({
@@ -365,6 +423,115 @@ onLocalDynamoDb('sheet workflow repositories, on DynamoDB', () => {
       expect(await sends.deleteSome(id, 3)).toBe(3);
       expect(await sends.deleteSome(id, 3)).toBe(2);
       expect(await sends.deleteSome(id, 3)).toBe(0);
+    });
+  });
+
+  describe('sends that wait for a delay', () => {
+    it('keeps them apart from those ready to go, until their wait ends', async () => {
+      const id = randomUUID();
+      const waiting = (key: string) =>
+        send(id, key, {
+          state: 'scheduled',
+          rule_id: 'r1',
+          send_at: at(60),
+          pending_workflow_id: `${id}#scheduled`,
+        });
+      for (const key of ['#1', '#2']) await sends.create(waiting(key));
+      await sends.create(send(id, '#3'));
+
+      const scheduled = await sends.listScheduled(id);
+      expect(scheduled.map((s) => s.row_key).sort()).toEqual(['#1', '#2']);
+      expect(scheduled[0]).not.toHaveProperty('components');
+      expect((await sends.listPending(id, 10)).map((s) => s.row_key)).toEqual([
+        '#3',
+      ]);
+
+      const ready = { state: 'pending' as const, error: null, to: '911' };
+      expect(await sends.endWait(id, '#1#1', ready)).toBe(true);
+      expect(await sends.endWait(id, '#1#1', ready)).toBe(false);
+      expect(
+        await sends.endWait(id, '#2#1', { state: 'cancelled', error: 'Gone' }),
+      ).toBe(true);
+
+      expect(await sends.listScheduled(id)).toEqual([]);
+      expect(await sends.listPending(id, 10)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            row_key: '#1',
+            to: '911',
+            state: 'pending',
+          }),
+        ]),
+      );
+      const all = (await sends.listRecent(id, 10)).sends;
+      expect(all.find((s) => s.row_key === '#2')).toMatchObject({
+        state: 'cancelled',
+        error: 'Gone',
+      });
+    });
+  });
+
+  describe('sheets shared with the chatbot', () => {
+    const sheetOf = (
+      id: string,
+      cells: string[][],
+      share_with: 'row_customer' | 'everyone' = 'row_customer',
+    ): ChatbotSheet =>
+      chatbotSheetOf(
+        id,
+        'Orders',
+        {
+          columns: ['ID', 'Phone', 'Status'],
+          rows: cells.map(([ID, Phone, Status]) => ({ ID, Phone, Status })),
+        },
+        { share_with, columns: ['ID', 'Status'], about: null },
+        'Phone',
+      );
+    const MANY = Array.from({ length: 130 }, (_, n) => [
+      `#${n}`,
+      String(9_000_000_000 + n),
+      'Packed',
+    ]);
+
+    it('holds the rows of each customer, and lets go of those that left', async () => {
+      const [account, id] = [randomUUID(), randomUUID()];
+      await chatbots.save(account, id, sheetOf(id, MANY), at(0));
+      expect(await chatbots.getHeader(account, id)).toMatchObject({
+        rows: 130,
+        columns: ['ID', 'Status'],
+      });
+      const rowsOf = (phone: string) =>
+        chatbots.getRows(account, `row#${id}#${phone}`);
+      expect(await rowsOf('919000000129')).toEqual([['#129', 'Packed']]);
+
+      const left = [['#0', '9000000000', 'Shipped']];
+      await chatbots.save(account, id, sheetOf(id, left), at(1));
+      expect(await rowsOf('919000000000')).toEqual([['#0', 'Shipped']]);
+      expect(await rowsOf('919000000129')).toEqual([]);
+    });
+
+    it('changes from one customer at a time to everyone, and is gone when cleared', async () => {
+      const [account, id, other] = [randomUUID(), randomUUID(), randomUUID()];
+      await chatbots.save(
+        account,
+        other,
+        sheetOf(other, MANY.slice(0, 1)),
+        at(0),
+      );
+      await chatbots.save(account, id, sheetOf(id, MANY), at(0));
+      await chatbots.save(account, id, sheetOf(id, MANY, 'everyone'), at(1));
+      const header = (await chatbots.getHeader(account, id))!;
+      const part = `part#${id}#${header.version}#0001`;
+      expect(await chatbots.getRows(account, part)).toHaveLength(130);
+      expect(await chatbots.getRows(account, `row#${id}#919000000001`)).toEqual(
+        [],
+      );
+
+      await chatbots.hide(account, id);
+      expect(await chatbots.getHeader(account, id)).toBeUndefined();
+      await chatbots.clear(account, id);
+      expect(await chatbots.getRows(account, part)).toEqual([]);
+      expect(await chatbots.getHeader(account, other)).toBeDefined();
     });
   });
 });

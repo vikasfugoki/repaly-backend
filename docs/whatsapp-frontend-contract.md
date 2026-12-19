@@ -214,11 +214,13 @@ Errors: `400` template not found / not approved / missing `to` · `502` Meta rej
 
 ---
 
-## 8. Sheet workflows (order updates from a sheet)
+## 8. Sheets (messages and the AI chatbot, from a spreadsheet)
 
 Intent: the number follows a spreadsheet by its **public link**. The backend reads
-it again every few minutes; when a row is new, or the value in its status column
-changes, the customer in that row gets the template set for that status.
+it again every few minutes. One connected sheet can do either of these, or both:
+
+- **send messages** (`rules`): when something happens to a row, a template goes out;
+- **inform the AI chatbot** (`chatbot`): the chatbot answers customers from it.
 
 All routes are under `/whatsapp/:accountId/sheet-workflows`.
 
@@ -229,27 +231,32 @@ sheets per number.
 
 ### Screens
 
-1. **Connect:** paste the link → `preview` → show the columns → the seller picks
-   the key column (different on every row, e.g. Order ID), the phone column, the
-   name column (optional) and the status column → adds one rule per status → `create`.
-2. **A rule:** a status value, an approved template (`GET :accountId/templates`),
-   and what fills each `{{variable}}` of its body: text with `{{row.<column>}}`
-   and `{{contact.name}}` in it.
-3. **List / detail:** the last check, `lastError` in red as it is, pause/resume,
-   "check now", "skip changes", the sent messages, delete.
+1. **Connect:** paste the link → `preview` → show the columns → ask what the sheet is
+   for: send messages, inform the chatbot, or both.
+2. **Messages:** the key column (different on every row, e.g. Order ID), the phone
+   column, the name column (optional), the status column (only for a rule about a
+   status) → add rules.
+3. **A rule:** *when* (trigger) → *only if* (conditions, optional) → *send* (template and
+   what fills it) → *to* (the customer or a team number) → *wait* (delay, optional).
+4. **Chatbot:** who may be told what is in a row, which columns, and what the sheet is.
+   Show `warnings` after saving. The chatbot only answers when AI reply is on
+   (`GET :accountId/ai-reply`), so link there when it is off.
+5. **List / detail:** the last check, `lastError` in red as it is, pause/resume,
+   "check now", "skip changes", the messages, delete.
 
 ### Routes
 
 | Route | Body | Does |
 |---|---|---|
 | `POST /preview` | `{ url }` | Reads the link, saves nothing |
-| `POST /` | see below | Creates it. Rows already in the sheet are only remembered: nothing is sent for them |
+| `POST /` | see below | Creates it. Rows already in the sheet are only remembered: nothing is sent for them. Answers `{ workflow, warnings }` |
 | `GET /`, `GET /:workflowId` | | `{ workflows }` / `{ workflow }` |
-| `PUT /:workflowId` | any of `name, phoneColumn, nameColumn, statusColumn, rules, sendForNewRows, checkEveryMinutes, paused` | The link and the key column cannot change |
+| `PUT /:workflowId` | any of the fields of create except `url`, and `paused` | `rules` replaces every rule, `chatbot: null` stops sharing. `keyColumn` can be set when there is none, not changed. Answers `{ workflow, warnings }` |
 | `POST /:workflowId/check` | | Reads the sheet now; answers `{ workflow, sends: { sent, failed, waiting } }` |
 | `POST /:workflowId/skip-changes` | | Remembers the sheet as it is, sends nothing (after a bulk edit: pause → edit → this → resume) |
-| `POST /:workflowId/test` | `{ rowKey }` or `{ row: { column: value } }` | What that row would be sent. Sends nothing |
+| `POST /:workflowId/test` | `{ rowKey }` or `{ row: { column: value } }`, and `ruleId` for one rule | What that row would be sent. Sends nothing |
 | `GET /:workflowId/sends?limit=&cursor=` | | The messages, newest first |
+| `GET /:workflowId/chatbot?phone=` | | What the chatbot has of the sheet |
 | `DELETE /:workflowId` | | |
 
 ```jsonc
@@ -261,26 +268,98 @@ sheets per number.
 {
   "name": "Orders",
   "url": "https://docs.google.com/spreadsheets/d/.../edit?gid=0",
-  "keyColumn": "Order ID",
-  "phoneColumn": "Phone",
+  "keyColumn": "Order ID",           // required with rules
+  "phoneColumn": "Phone",            // required to message customers, and for shareWith "row_customer"
   "nameColumn": "Customer",          // optional
-  "statusColumn": "Status",
-  "sendForNewRows": true,            // optional, default true: a new row whose status has a rule is messaged too
+  "statusColumn": "Status",          // required for a rule about a status
+  "sendForNewRows": true,            // optional, default true: a new row counts as a change for status and column rules
+  "sendBetween": { "from": "09:00", "to": "21:00" },  // optional: other messages wait for these hours (Indian time)
   "checkEveryMinutes": 15,           // optional, 5 to 1440
-  "rules": [
-    { "status": "Shipped", "templateName": "order_shipped", "language": "en",
-      "variables": { "1": "{{contact.name}}", "2": "{{row.Order ID}}" } },
-    { "status": "Delivered", "templateName": "order_delivered", "language": "en" }
-  ]
+  "rules": [ /* up to 20, see "A rule" */ ],
+  "chatbot": null                    // or see "The chatbot". Without rules this is required
 }
+```
 
-// a workflow, as every route returns it
+### A rule
+
+```jsonc
+{
+  "id": "a1b2c3d4",                  // from the backend. Send it back on PUT; leave it out for a new rule
+  "when": { "type": "status", "status": "Shipped" },
+  "conditions": [{ "column": "Amount", "is": "greater_than", "value": "1000" }],  // optional, up to 5, all must hold
+  "delayMinutes": 0,                 // optional, up to 43200 (30 days). Not with a date
+  "oncePerRow": false,               // optional: at most one message per row from this rule
+  "sendTo": "customer",              // or a phone number of the team, e.g. "+919876543210"
+  "templateName": "order_shipped", "language": "en",
+  "variables": { "1": "{{contact.name}}", "2": "{{row.Order ID}}" },
+  "header": "{{row.Photo}}",         // only when the template's header has a photo (an https link) or a variable
+  "buttons": { "0": "{{row.Tracking Link}}" }  // only for buttons with a variable, or a coupon code; by position from 0
+}
+```
+
+`when` is one of:
+
+| `when` | Sends when |
+|---|---|
+| `{ "type": "status", "status": "Shipped" }` | the status column becomes this. `"status": "Shipped"` on the rule itself also still works |
+| `{ "type": "new_row" }` | a row is added |
+| `{ "type": "column_filled", "column": "Tracking Link" }` | the column was empty and gets a value |
+| `{ "type": "column_changed", "column": "Delivery Date" }` | the column gets another value (clearing it does not count) |
+| `{ "type": "date", "column": "Due Date", "days": -2, "at": "10:00", "everyYear": false }` | `days` after the date in the column, before it when negative, at that time in India. `everyYear` for birthdays |
+
+`is` in a condition: `equals`, `not_equals`, `contains`, `not_contains`, `greater_than`,
+`less_than`, `empty`, `not_empty` (the last two have no `value`). Case does not matter.
+
+What fills a variable, the header or a button is text with `{{row.<column>}}` and
+`{{contact.name}}` in it. A button may get the whole link: the part the template already
+has is taken off.
+
+Ideas to offer as presets: order confirmed (`new_row`), tracking link (`column_filled`),
+review request (status Delivered, delay 2 days), payment reminder (`date`, −2 days, if
+Paid is not Yes), COD confirmation (`new_row`, if Payment equals COD), birthday
+(`date`, every year), team alert (status Cancelled, `sendTo` a team number).
+
+### The chatbot
+
+```jsonc
+"chatbot": {
+  "shareWith": "row_customer",       // or "everyone"
+  "columns": ["Order ID", "Status", "Courier"],  // 1 to 25. The chatbot never sees any other column
+  "about": "Orders of our customers" // optional, up to 200 characters. Helps the AI know when to use it
+}
+```
+
+- **`row_customer`** — for orders, bookings, dues. A customer is only told the rows that
+  have the number they write from. Needs `phoneColumn`. The last 20 rows per customer.
+- **`everyone`** — for products, prices, shops, questions and answers. Anyone may be told
+  every row. At most 5,000 rows (about 1 MB); `leftOut` says how many did not fit.
+
+Suggested words for the choice: "Each customer sees only their own rows" / "Anyone can
+ask about any row". Before saving `everyone`, list the chosen columns once more.
+
+```jsonc
+// GET /:workflowId/chatbot?phone=9876543210   ("What does the chatbot know about this customer?")
+{ "success": true, "shared": true, "shareWith": "row_customer", "columns": ["Order ID", "Status"],
+  "rowCount": 240, "checkedAt": "…", "rows": [{ "Order ID": "#1001", "Status": "Shipped" }] }
+// "everyone": no phone needed, the first 5 rows. Nothing shared, or paused: { "success": true, "shared": false }
+```
+
+### A workflow, as every route returns it
+
+```jsonc
 {
   "id": "5b0c…", "name": "Orders", "url": "…", "source": "google_sheets",
   "columns": ["Order ID", "Customer", "Phone", "Status"],
-  "keyColumn": "Order ID", "phoneColumn": "Phone", "nameColumn": "Customer", "statusColumn": "Status",
-  "rules": [{ "status": "Shipped", "templateName": "order_shipped", "language": "en", "variables": { "1": "…", "2": "…" } }],
-  "sendForNewRows": true, "checkEveryMinutes": 15, "paused": false,
+  "keyColumn": "Order ID", "phoneColumn": "Phone", "nameColumn": "Customer", "statusColumn": "Status",  // any may be null
+  "rules": [{ "id": "a1b2c3d4", "when": { "type": "status", "status": "Shipped" },
+              "status": "Shipped",   // null when the rule is not about a status
+              "conditions": [], "delayMinutes": 0, "oncePerRow": false, "sendTo": "customer",
+              "templateName": "order_shipped", "language": "en", "variables": { "1": "…", "2": "…" },
+              "header": null, "buttons": {} }],
+  "sendForNewRows": true, "sendBetween": null, "checkEveryMinutes": 15, "paused": false,
+  "chatbot": { "shareWith": "row_customer", "columns": ["Order ID", "Status"], "about": null,
+               "rows": 238, "leftOut": 2,   // leftOut: no usable phone number, or over the limit
+               "error": null },             // show as it is. null when the sheet is not shared
   "lastCheckedAt": "2026-12-18T10:00:00.000Z", "nextCheckAt": "2026-12-18T10:15:00.000Z",
   "lastResult": { "rows": 240, "added": 1, "changed": 3, "queued": 4,
                   "withoutKey": 0, "repeatedKey": 0, "withoutPhone": 2 },
@@ -290,35 +369,51 @@ sheets per number.
 
 // GET /:workflowId/sends
 { "success": true, "nextCursor": "eyJ…",   // null on the last page
-  "sends": [{ "id": "#1001#2", "rowKey": "#1001", "to": "919876543210", "contactName": "Ravi",
-              "status": "Shipped", "templateName": "order_shipped", "language": "en",
-              "state": "sent",              // pending | sending | sent | delivered | read | failed
-              "error": null,                // why, when failed: show it as it is
-              "messageId": "wamid.HBg…", "createdAt": "…", "sentAt": "…" }] }
+  "sends": [{ "id": "#1001#2#a1b2c3d4", "ruleId": "a1b2c3d4", "rowKey": "#1001",
+              "to": "919876543210", "contactName": "Ravi",
+              "status": "Shipped",          // of the row; "" without a status column
+              "templateName": "order_shipped", "language": "en",
+              "state": "sent",              // scheduled | pending | sending | sent | delivered | read | failed | cancelled
+              "error": null,                // why, when failed or cancelled: show it as it is
+              "messageId": "wamid.HBg…", "createdAt": "…",
+              "sendAt": null,               // when its delay is over
+              "sentAt": "…" }] }
 
-// POST /:workflowId/test
-{ "success": true, "matched": true, "status": "Shipped", "to": "919876543210",
+// POST /:workflowId/test: every rule is tried as if what it waits for just happened
+{ "success": true, "matched": true,
+  "ruleId": "a1b2c3d4", "status": "Shipped", "to": "919876543210",   // the first rule that fits
   "templateName": "order_shipped", "language": "en",
   "variables": { "1": "Ravi", "2": "#1001" }, "emptyVariables": [],
-  "preview": "Hi Ravi, order #1001 is on its way." }
-// or { "success": true, "matched": false, "reason": "No rule is set for the status \"Packed\"." }
+  "problem": null,                          // why Meta would refuse it, e.g. a photo that is no link
+  "preview": "Hi Ravi, order #1001 is on its way.",
+  "results": [{ "ruleId": "…", "matches": false, "reason": "Amount is not more than 1000", /* and the fields above */ }] }
+// or { "success": true, "matched": false, "reason": "No rule is set for the status \"Packed\".", "results": [...] }
 ```
 
 Things to know:
 
 - Status values are matched without regard to case or spaces around ("shipped " = "Shipped").
-- Only a change of the **status** column sends a message. Edits to other columns do not.
-- A template may have any number of variables in its body. Variables in the header
-  or buttons, and photo, video or document headers, are refused when the rule is saved.
+- One change can fit several rules; each sends its message.
+- A column just added to the sheet can be used after the next read: call `check` first.
+- Only the status and the columns a rule waits for send a message. Edits to other columns do not.
+- **Delay:** the message is `scheduled` until `sendAt`. Then it goes out with what the row
+  says by then, or is `cancelled` when the row no longer fits: another status, a condition
+  that no longer holds, the row or the rule gone.
+- **Dates** may be written `2026-12-25`, `25/12/2026`, `25 Dec 2026` or `Dec 25, 2026`. A rule
+  does not send for a moment before it was made, or more than a day late.
+- Messages go out at the first check after their moment, so within about 5 minutes of a date
+  or a delay, and within `checkEveryMinutes` plus 5 of a change. The chatbot is as far behind.
 - Rows with nothing in the key column, a key an earlier row has, or no usable phone
   number are left out and counted in `lastResult`. A 10-digit number is taken as Indian (+91).
 - A send whose variable comes out empty for its row is saved as `failed` with the reason.
   A message that could not go out within 24 hours is dropped, not sent late.
+- Video and document headers, and carousels, are refused when the rule is saved.
 - `sent` only means Meta took the message. What Meta reports afterwards shows in the
   same `state`: `delivered`, `read`, or `failed` with Meta's reason in `error` (for
   example billing that is not set up). It arrives a few seconds after the send, so
   fetch the sends again shortly after a check. The `sends` counts of `check` are from
   before that.
+- Pausing or deleting a sheet, or `chatbot: null`, takes it away from the chatbot at once.
 - Errors: `400` with a `message` to show as it is (unreadable link, missing column,
   template not approved, sheet being read right now) · `404` no such workflow.
 

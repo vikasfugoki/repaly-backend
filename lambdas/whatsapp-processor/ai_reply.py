@@ -4,6 +4,8 @@
 # row (load_seller). No row = number disconnected, ai_reply.enabled not true = seller turned the AI off: no reply.
 # A product code in the message and a connected Shopify store: the product itself is the reply (photo, price, link),
 # without the AI (_find_products, shopify_products.py).
+# Sheets the seller shares with the AI (orders, products...) are added to the prompt, and searched when they are too big
+# for it (sheets.py).
 # settings.AI_REPLY_PRINT_ONLY: True = the reply is only printed, False = it is sent to the customer on WhatsApp.
 # Best-effort like the printed history: a problem here is logged, it never retries or stops the queue.
 
@@ -15,6 +17,7 @@ from datetime import datetime
 import chat_log
 import db
 import settings
+import sheets
 import shopify_products
 import whatsapp_api
 from helpers import log, now, post_json
@@ -117,9 +120,11 @@ def _respond(pnid: str, customer: str, item: dict, chat: list[dict] | None, name
             _send_products(pnid, customer, item, products, seller["access_token"])
         return
 
-    messages = [{"role": "system", "content": _system_prompt(context, store_rules)}] + _conversation(chat, item)
+    sheet_prompt, searchable = sheets.for_customer(pnid, customer)
+    messages = [{"role": "system", "content": _system_prompt(context, store_rules + sheet_prompt)}]
+    messages += _conversation(chat, item)
     started = time.time()
-    reply, data = _ask_openai(messages, settings.OPENAI_TIMEOUT_S)
+    reply, data = _answer(messages, searchable, item)
     if not reply:
         log(logging.WARNING, "ai_reply_skipped", reason="empty AI reply", wamid=item["wamid"])
         return
@@ -175,9 +180,32 @@ def _meant_as_codes(numbers: list[str], chat: list[dict] | None, item: dict) -> 
     return set(re.findall(r"[\d_-]+", reply)) & set(numbers)
 
 
-def _ask_openai(messages: list[dict], timeout: float) -> tuple[str, dict]:  # (answer text, OpenAI's full response)
+def _answer(messages: list[dict], searchable: dict[str, dict], item: dict) -> tuple[str, dict]:
+    # the reply; with big sheets the AI may first look things up in them, at most SHEET_SEARCHES times
+    if not searchable:
+        return _ask_openai(messages, settings.OPENAI_TIMEOUT_S)
+    messages, tools = list(messages), [sheets.tool(searchable)]
+    for left in range(settings.SHEET_SEARCHES, -1, -1):
+        reply, data = _ask_openai(messages, settings.OPENAI_TIMEOUT_S, tools=tools,
+                                  tool_choice="auto" if left else "none")
+        message = data["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if not calls:
+            break
+        messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
+        for call in calls:
+            asked = call["function"].get("arguments")
+            found = sheets.search(searchable, asked)
+            log(logging.INFO, "sheet_search", wamid=item["wamid"], asked=asked, answer=found.split("\n", 1)[0])
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": found})
+        latest = " ".join(chat_log.text_of(item["type"], item.get("content")).split())
+        messages.append({"role": "system", "content": sheets.ANSWER_NOW.format(text=latest[:500])})
+    return reply, data
+
+
+def _ask_openai(messages: list[dict], timeout: float, **options) -> tuple[str, dict]:  # (answer text, OpenAI's full response)
     data = post_json(OPENAI_URL, {"model": settings.OPENAI_MODEL, "messages": messages,
-                                  "max_completion_tokens": settings.AI_MAX_REPLY_TOKENS},
+                                  "max_completion_tokens": settings.AI_MAX_REPLY_TOKENS, **options},
                      token=settings.OPENAI_API_KEY, timeout=timeout)
     return (data["choices"][0]["message"].get("content") or "").strip(), data
 

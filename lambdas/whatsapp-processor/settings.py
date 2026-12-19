@@ -15,15 +15,17 @@ SHOPIFY_CONNECTIONS_TABLE = os.environ.get("SHOPIFY_CONNECTIONS_TABLE",         
                                            "whatsapp_shopify_connection_repository")  # store, written by
                                                                                   # repaly-backend: shopify_domain,
                                                                                   # access_token, token_status
+CHATBOT_SHEETS_TABLE = os.environ.get("CHATBOT_SHEETS_TABLE", "whatsapp_chatbot_sheets")  # sheets shared with the
+                                                                                  # AI, written by repaly-backend
 
 MESSAGES_BY_CONV_INDEX = "by_conv"     # wa_messages: conv_key + ts
 CHANNELS_BY_WABA_INDEX = "by_waba"     # wa_channels: waba_id
 
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "3"))  # after this many failed tries, stop all processing
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()  # INFO | DEBUG
-TIME_GUARD_MS = 60_000                                    # stop picking new records when less than 60 s are left
-                                                          # (one customer message: history query + Shopify + OpenAI
-                                                          # + sending up to 3 products ~55 s)
+TIME_GUARD_MS = 90_000                                    # stop picking new records when less than 90 s are left
+                                                          # (one customer message: history query + Shopify + OpenAI,
+                                                          # up to 3 times with sheets, + sending ~85 s)
 PREVIEW_CHARS = 200                                       # inbox preview length
 
 # chat history in CloudWatch (chat_log.py)
@@ -55,3 +57,12 @@ SHOPIFY_TIMEOUT_S = 5                                     # no answer in this ti
 MAX_PRODUCT_CODES = 3                                     # codes looked up for one customer message
 MAX_PRODUCTS = 3                                          # products sent for one customer message
 CODE_CHECK_TIMEOUT_S = 8                                  # AI check "is 518 a code or a price?"
+
+# sheets the seller shares with the AI (sheets.py)
+SHEET_MAX_AGE_H = 48                                      # a sheet not read for this long is not used any more
+SHEETS_IN_MEMORY = 4                                      # big sheets kept between messages, at most 1 MB each
+SHEET_PROMPT_CHARS = 6000                                 # rows put into the prompt as they are; more -> search
+SHEET_ROW_CHARS = 1200                                    # one row in the prompt
+SHEET_RESULTS = 10                                        # rows answered to one search
+SHEET_RESULT_CHARS = 6000
+SHEET_SEARCHES = 2                                        # searches before the AI has to answer

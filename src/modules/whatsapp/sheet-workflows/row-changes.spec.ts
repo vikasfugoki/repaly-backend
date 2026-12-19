@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { diffRows, scanRows } from './row-changes';
+import { diffRows, marksOf, scanRows } from './row-changes';
 
 const mapping = {
   key_column: 'Order ID',
@@ -103,6 +103,10 @@ describe('diffRows', () => {
         version: 1,
         isNew: true,
         previousStatus: null,
+        statusChanged: true,
+        changed: [],
+        filled: [],
+        isChange: true,
       },
     ]);
   });
@@ -116,6 +120,10 @@ describe('diffRows', () => {
         version: 4,
         isNew: false,
         previousStatus: 'Confirmed',
+        statusChanged: true,
+        changed: [],
+        filled: [],
+        isChange: true,
       },
     ]);
   });
@@ -133,5 +141,56 @@ describe('diffRows', () => {
     expect(diffRows([scanned('#1', '')], known)).toMatchObject([
       { version: 2, isNew: false, previousStatus: 'Shipped' },
     ]);
+  });
+
+  describe('with columns a rule watches', () => {
+    const LINK = ['Link'];
+    const withLink = (Link: string) => {
+      const row = scanned('#1', 'Shipped');
+      return { ...row, values: { ...row.values, Link } };
+    };
+    const knownWith = (Link: string) =>
+      new Map([
+        [
+          '#1',
+          {
+            status: 'Shipped',
+            version: 2,
+            marks: marksOf(withLink(Link), LINK),
+          },
+        ],
+      ]);
+
+    it('tells a column that was filled from one that only changed', () => {
+      expect(diffRows([withLink('a')], knownWith(''), LINK)).toMatchObject([
+        { version: 3, statusChanged: false, changed: LINK, filled: LINK },
+      ]);
+      expect(diffRows([withLink('b')], knownWith('a'), LINK)).toMatchObject([
+        { version: 3, changed: LINK, filled: [] },
+      ]);
+    });
+
+    it('remembers a cleared column, so that filling it again counts', () => {
+      expect(diffRows([withLink('')], knownWith('a'), LINK)).toMatchObject([
+        { version: 3, isChange: true, changed: [], filled: [] },
+      ]);
+    });
+
+    it('finds nothing when only the spacing differs', () => {
+      expect(diffRows([withLink('a  b ')], knownWith('a b'), LINK)).toEqual([]);
+    });
+
+    it('only remembers a column it knows nothing of yet', () => {
+      const known = new Map([['#1', { status: 'Shipped', version: 2 }]]);
+      expect(diffRows([withLink('a')], known, LINK)).toMatchObject([
+        { version: 2, isChange: false, changed: [], filled: [] },
+      ]);
+    });
+
+    it('never keeps the value itself', () => {
+      expect(JSON.stringify(marksOf(withLink('secret'), LINK))).not.toContain(
+        'secret',
+      );
+    });
   });
 });
