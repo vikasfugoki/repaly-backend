@@ -68,6 +68,19 @@ import { WhatsappAccountService } from './modules/whatsapp/whatsapp.service';
 import { WhatsappBroadcastBatchRepositoryService } from '@database/dynamodb/repository-services/whatsapp.broadcast.batch.service';
 import { WhatsappBroadcastRecipientRepositoryService } from '@database/dynamodb/repository-services/whatsapp.broadcast.recipient.service';
 import { WhatsappBroadcastService } from './modules/whatsapp/whatsapp-broadcast.service';
+import { WhatsappSheetWorkflowRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.service';
+import { WhatsappSheetWorkflowRowRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.row.service';
+import { WhatsappChatbotSheetRepositoryService } from '@database/dynamodb/repository-services/whatsapp.chatbot.sheet.service';
+import { WhatsappMessageStatusRepositoryService } from '@database/dynamodb/repository-services/whatsapp.message.status.service';
+import { WhatsappSheetWorkflowSendRepositoryService } from '@database/dynamodb/repository-services/whatsapp.sheet.workflow.send.service';
+import { SheetFetcher } from './modules/whatsapp/sheet-workflows/reading/sheet-fetcher';
+import { SheetReader } from './modules/whatsapp/sheet-workflows/reading/sheet-reader.service';
+import { WhatsappSheetWorkflowController } from './modules/whatsapp/sheet-workflows/whatsapp-sheet-workflow.controller';
+import { WhatsappSheetWorkflowService } from './modules/whatsapp/sheet-workflows/whatsapp-sheet-workflow.service';
+import { WhatsappAiAgentRepositoryService } from '@database/dynamodb/repository-services/whatsapp.ai.agent.service';
+import { WhatsappConversationRepositoryService } from '@database/dynamodb/repository-services/whatsapp.conversation.service';
+import { WhatsappAiAgentController } from './modules/whatsapp/ai-agent/whatsapp-ai-agent.controller';
+import { WhatsappAiAgentService } from './modules/whatsapp/ai-agent/whatsapp-ai-agent.service';
 import { FacebookController } from './modules/facebook/facebook.controller';
 import { FacebookAccountService } from './modules/facebook/facebook.service';
 import { FacebookMediaPaginationService } from './modules/facebook/facebook-media-pagination.service';
@@ -99,6 +112,8 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     InstagramAccountController,
     FacebookController,
     WhatsappController,
+    WhatsappSheetWorkflowController,
+    WhatsappAiAgentController,
     AIController,
     ShopifyAuthController
   ],
@@ -160,6 +175,17 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     WhatsappBroadcastBatchRepositoryService,
     WhatsappBroadcastRecipientRepositoryService,
     WhatsappBroadcastService,
+    WhatsappSheetWorkflowRepositoryService,
+    WhatsappSheetWorkflowRowRepositoryService,
+    WhatsappSheetWorkflowSendRepositoryService,
+    WhatsappMessageStatusRepositoryService,
+    WhatsappChatbotSheetRepositoryService,
+    SheetFetcher,
+    SheetReader,
+    WhatsappSheetWorkflowService,
+    WhatsappAiAgentRepositoryService,
+    WhatsappConversationRepositoryService,
+    WhatsappAiAgentService,
     InstagramAccountLinkingRepositoryService,
     FacebookAccountLinkingRepositoryService,
     InstagramCommentAnalyticsRepositoryService,

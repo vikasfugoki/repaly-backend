@@ -3,6 +3,7 @@ import { EnvironmentService } from '../utils/environment/environment.service';
 import { WhatsappBusinessAccountRepositoryService } from '@database/dynamodb/repository-services/whatsapp.business.account.service';
 import { WhatsappContactRepositoryService } from '@database/dynamodb/repository-services/whatsapp.contact.service';
 import { WhatsappShopifyConnectionRepositoryService } from '@database/dynamodb/repository-services/whatsapp.shopify.connection.service';
+import { WhatsappAiAgentRepositoryService } from '@database/dynamodb/repository-services/whatsapp.ai.agent.service';
 import { GoogleUserRepositoryService } from '@database/dynamodb/repository-services/google.user.service';
 import { FacebookUserRepositoryService } from '@database/dynamodb/repository-services/facebook.user.service';
 import { buildPresetTemplate, listTemplatePresets } from './whatsapp-template-presets';
@@ -72,6 +73,7 @@ export class WhatsappAccountService {
     private readonly whatsappBusinessAccountRepositoryService: WhatsappBusinessAccountRepositoryService,
     private readonly whatsappContactRepositoryService: WhatsappContactRepositoryService,
     private readonly whatsappShopifyConnectionRepositoryService: WhatsappShopifyConnectionRepositoryService,
+    private readonly whatsappAiAgentRepositoryService: WhatsappAiAgentRepositoryService,
     private readonly googleUserRepository: GoogleUserRepositoryService,
     private readonly facebookUserRepository: FacebookUserRepositoryService,
     private readonly environmentService: EnvironmentService,
@@ -344,6 +346,13 @@ export class WhatsappAccountService {
       await this.whatsappShopifyConnectionRepositoryService.deleteConnection(accountId);
     } catch (e) {
       console.error('Failed to delete the Shopify connection (non-fatal):', e);
+    }
+
+    // Whoever connects this number next must not get what this seller wrote for the AI.
+    try {
+      await this.whatsappAiAgentRepositoryService.deleteAll(accountId);
+    } catch (e) {
+      console.error('Failed to delete the AI agent (non-fatal):', e);
     }
 
     console.log('WhatsApp disconnected for account:', accountId);
@@ -811,6 +820,27 @@ export class WhatsappAccountService {
       );
     }
 
+    return this.postTemplate(accountId, accessToken, { ...body, to });
+  }
+
+  /**
+   * Sends a template the caller has already checked is approved: one call to
+   * Meta. For sheet workflows, which check a template once when a rule is saved
+   * and then send it for many rows.
+   */
+  async sendCheckedTemplate(
+    accountId: string,
+    body: { to: string; templateName: string; language: string; components?: any[] },
+  ) {
+    const { accessToken } = await this.requireConnection(accountId);
+    return this.postTemplate(accountId, accessToken, body);
+  }
+
+  private async postTemplate(
+    accountId: string,
+    accessToken: string,
+    body: { to: string; templateName: string; language: string; components?: any[] },
+  ) {
     const templatePayload: Record<string, any> = {
       name: body.templateName,
       language: { code: body.language },
@@ -827,7 +857,7 @@ export class WhatsappAccountService {
       },
       body: JSON.stringify({
         messaging_product: 'whatsapp',
-        to,
+        to: body.to,
         type: 'template',
         template: templatePayload,
       }),
@@ -845,7 +875,7 @@ export class WhatsappAccountService {
     return {
       success: true,
       message_id: result?.messages?.[0]?.id ?? null,
-      to: result?.contacts?.[0]?.wa_id ?? to,
+      to: result?.contacts?.[0]?.wa_id ?? body.to,
     };
   }
 
