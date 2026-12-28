@@ -339,6 +339,7 @@ describe('WhatsappAiAgentService', () => {
       kind: 'carousel',
       cards,
       products: ['Red silk, code S1'],
+      orders: [],
       did: [{ action: 'open_skill' }],
       steps,
       hand_over: { needed: false, reason: '' },
@@ -519,6 +520,88 @@ describe('WhatsappAiAgentService', () => {
         store_url: 'https://shop.in/',
       },
     });
+  });
+
+  it('saves the order source, hides its key and tests with it', async () => {
+    const api = {
+      source: {
+        type: 'api',
+        url: 'https://shop.in/api/orders',
+        params: [
+          { name: 'id', value: '{order}', in: 'query' },
+          { name: 'x-api-key', value: 'KEY-1', in: 'header', secret: true },
+        ],
+      },
+    };
+    answer({ type: 'api', ok: true });
+    const saved = await service.saveOrders(ACCOUNT, { orders: api });
+    expect(agent.orders.source.params[1].value).toBe('KEY-1');
+    expect(JSON.stringify(saved)).not.toContain('KEY-1');
+    expect(JSON.stringify(await service.get(ACCOUNT))).not.toContain('KEY-1');
+    const shown = (await service.get(ACCOUNT)).orders;
+
+    // The page sends back what it was shown: the agent still gets the key.
+    answer({ reply: 'Shipped.', steps: [], orders: ['Order 1 …'] });
+    const tested = await service.test(ACCOUNT, {
+      messages: [{ from: 'customer', text: 'where is order 1?' }],
+      orders: shown,
+    });
+    expect(tested.orders).toEqual(['Order 1 …']);
+    expect(payloads().at(-1).orders.source.params[1].value).toBe('KEY-1');
+
+    answer({ found: [], not_found: true });
+    await service.tryOrders(ACCOUNT, { number: '#1', orders: shown });
+    expect(payloads().at(-1)).toMatchObject({
+      source: 'orders',
+      action: 'try',
+      number: '#1',
+    });
+    expect(payloads().at(-1).orders.source.params[1].value).toBe('KEY-1');
+    await expect(service.tryOrders(ACCOUNT, {})).rejects.toThrow(
+      'order number',
+    );
+    await expect(service.tryOrders(ACCOUNT, { phone: '12' })).rejects.toThrow(
+      'country code',
+    );
+  });
+
+  it('keeps an uploaded order file, shows it, then uses it', async () => {
+    answer({ ok: true, orders: 2, saved: false });
+    const file = {
+      originalname: 'orders.xlsx',
+      size: 20,
+      buffer: Buffer.from('x'),
+    };
+    const preview = await service.uploadOrders(ACCOUNT, file, {
+      columns: '{"number": "Order ID"}',
+    });
+    const uploadId = preview.upload_id;
+    expect(s3Put.mock.calls[0][0].input).toMatchObject({
+      Key: `catalog/${ACCOUNT}/orders/uploads/${uploadId}`,
+      ServerSideEncryption: 'AES256',
+    });
+    expect(payloads()[0]).toEqual({
+      source: 'orders',
+      action: 'import',
+      account_id: ACCOUNT,
+      key: `catalog/${ACCOUNT}/orders/uploads/${uploadId}`,
+      file_name: 'orders.xlsx',
+      columns: { number: 'Order ID' },
+      save: false,
+    });
+    await expect(
+      service.uploadOrders(ACCOUNT, file, { columns: '{"amount": "Total"}' }),
+    ).rejects.toThrow('not an order field');
+    expect(s3Put).toHaveBeenCalledTimes(1); // a wrong column keeps nothing
+
+    answer({ ok: true, orders: 2, saved: true });
+    await service.importOrders(ACCOUNT, { upload_id: uploadId });
+    expect(agent?.orders).toBeUndefined(); // not switched unless asked
+    await service.importOrders(ACCOUNT, { upload_id: uploadId, use_it: true });
+    expect(agent.orders).toEqual({ source: { type: 'upload' } });
+    await expect(
+      service.importOrders(ACCOUNT, { upload_id: '../x.csv' }),
+    ).rejects.toThrow('upload_id');
   });
 
   it('refuses product files it cannot take', async () => {

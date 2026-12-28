@@ -29,6 +29,7 @@ import {
   parseTestChat,
   SKILL_PRESETS,
 } from './agent-config';
+import { ORDER_FIELDS, parseOrders, shownOrders } from './agent-orders';
 import { shownTurn } from './agent-turns';
 
 /**
@@ -56,6 +57,8 @@ interface TestAnswer {
   cards: Record<string, unknown>[];
   /** The same products, as text (what the page showed so far). */
   products: string[];
+  /** The orders it looked up, as the AI got them. */
+  orders: string[];
   /** The tools it used on the way, in order (what the page showed so far). */
   did: Record<string, unknown>[];
   /** Why it answered this way: [{step, text}]. */
@@ -89,6 +92,8 @@ interface UploadOptions {
 function uploadOptions(
   body: { columns?: unknown; currency?: unknown; file_name?: unknown },
   fallbackName: string,
+  fields: readonly string[] = PRODUCT_FIELDS,
+  kind = 'a product',
 ): UploadOptions {
   let columns: Record<string, string> | undefined;
   if (body.columns !== undefined && body.columns !== '') {
@@ -106,9 +111,9 @@ function uploadOptions(
     }
     columns = {};
     for (const [field, column] of Object.entries(given)) {
-      if (!(PRODUCT_FIELDS as readonly string[]).includes(field)) {
+      if (!fields.includes(field)) {
         throw new BadRequestException(
-          `${field} is not a product field (${PRODUCT_FIELDS.join(', ')}).`,
+          `${field} is not ${kind} field (${fields.join(', ')}).`,
         );
       }
       if (typeof column !== 'string' || !column.trim()) {
@@ -137,6 +142,10 @@ function uploadOptions(
 /** Where the backend keeps an uploaded product file; whatsapp_agent only reads files here. */
 const uploadKey = (accountId: string, uploadId: string) =>
   `catalog/${accountId}/uploads/${uploadId}`;
+/** The same for an uploaded order file (whatsapp_agent's orders/admin.py reads only these). */
+const orderUploadKey = (accountId: string, uploadId: string) =>
+  `catalog/${accountId}/orders/uploads/${uploadId}`;
+const UPLOAD_ID = /^[0-9a-f-]{36}\.(csv|xlsx)$/;
 
 const shownArticle = (article: Omit<StoredArticle, 'text'>) => ({
   id: article.article_id,
@@ -190,6 +199,10 @@ export class WhatsappAiAgentService {
       saved: agent !== undefined,
       /** What the page edits, then what it only shows for now (PUT keeps those as they are). */
       agent: { ...(agent ? configOf(agent) : newAgent()), ...extras },
+      /** Where order status is looked up (the Orders tab); secret values left out. */
+      orders: shownOrders(
+        (agent as Record<string, unknown> | undefined)?.orders,
+      ),
       /** The settings of `agent` that are not saved, so the agent uses its defaults. */
       defaults,
       updated_at: agent?.updated_at ?? null,
@@ -328,16 +341,22 @@ export class WhatsappAiAgentService {
       agent?: unknown;
       customer_phone?: unknown;
       mode?: unknown;
+      orders?: unknown;
     },
   ) {
     const chat = parseTestChat(body);
     const agent = body.agent === undefined ? undefined : parseAgent(body.agent);
+    const orders =
+      body.orders === undefined
+        ? undefined
+        : await this.ordersDraft(accountId, body.orders);
 
     const answer = await this.askAgent<Partial<TestAnswer>>({
       source: 'agent_test',
       account_id: accountId,
       ...chat,
       agent,
+      orders,
     });
     // A deployed Lambda from before test chats takes this for an empty queue.
     if (typeof answer.reply !== 'string') {
@@ -349,6 +368,7 @@ export class WhatsappAiAgentService {
       kind: answer.kind ?? (answer.reply ? 'text' : 'none'),
       cards: answer.cards ?? [],
       products: answer.products ?? [],
+      orders: answer.orders ?? [],
       did: answer.did ?? [],
       steps: answer.steps ?? [],
       hand_over: answer.hand_over ?? { needed: false, reason: '' },
@@ -480,7 +500,7 @@ export class WhatsappAiAgentService {
     },
   ) {
     const uploadId = typeof body?.upload_id === 'string' ? body.upload_id : '';
-    if (!/^[0-9a-f-]{36}\.(csv|xlsx)$/.test(uploadId)) {
+    if (!UPLOAD_ID.test(uploadId)) {
       throw new BadRequestException('upload_id must come from the upload.');
     }
     const result = await this.readUpload(
@@ -517,6 +537,169 @@ export class WhatsappAiAgentService {
       account_id: accountId,
       key: uploadKey(accountId, uploadId),
       ...options,
+      save,
+    });
+  }
+
+  // ---- orders -----------------------------------------------------------------
+
+  /** The saved orders setting (with its secret values). */
+  private async savedOrders(accountId: string): Promise<unknown> {
+    const saved = (await this.agentRepository.getAgent(accountId)) as
+      | Record<string, unknown>
+      | undefined;
+    return saved?.orders;
+  }
+
+  /** The setting on the screen, with the saved secret values the page does not have. */
+  private async ordersDraft(accountId: string, value: unknown) {
+    return parseOrders(value, await this.savedOrders(accountId));
+  }
+
+  /** Saves where order status is looked up (the Orders tab). */
+  async saveOrders(accountId: string, body: { orders?: unknown }) {
+    await this.aiReplyOf(accountId);
+    const orders = await this.ordersDraft(accountId, body?.orders);
+    await this.agentRepository.updateAgent(accountId, {
+      orders,
+      updated_at: new Date().toISOString(),
+    });
+    const status = await this.ordersStatus(accountId, {});
+    return { ...status, orders: shownOrders(orders) };
+  }
+
+  /** Is the order source working: how many orders, how old, examples, the error. */
+  async ordersStatus(accountId: string, body: { orders?: unknown }) {
+    const orders =
+      body?.orders === undefined
+        ? undefined
+        : await this.ordersDraft(accountId, body.orders);
+    const status = await this.askAgent<Record<string, unknown>>({
+      source: 'orders',
+      action: 'status',
+      account_id: accountId,
+      orders,
+    });
+    return { success: true, ...status };
+  }
+
+  /** What the agent would know for an order number, or for a customer's number. */
+  async tryOrders(
+    accountId: string,
+    body: { number?: unknown; phone?: unknown; orders?: unknown },
+  ) {
+    const number =
+      typeof body?.number === 'string' ? body.number.trim().slice(0, 40) : '';
+    const phone = String((body?.phone as string | undefined) ?? '').replace(
+      /\D/g,
+      '',
+    );
+    if (!number && !phone) {
+      throw new BadRequestException(
+        'Type an order number or a customer’s phone number.',
+      );
+    }
+    if (phone && (phone.length < 8 || phone.length > 15)) {
+      throw new BadRequestException(
+        'The customer’s number must have its country code, like 919876543210.',
+      );
+    }
+    const found = await this.askAgent<Record<string, unknown>>({
+      source: 'orders',
+      action: 'try',
+      account_id: accountId,
+      number,
+      phone,
+      orders:
+        body?.orders === undefined
+          ? undefined
+          : await this.ordersDraft(accountId, body.orders),
+    });
+    return { success: true, ...found };
+  }
+
+  /** Step 1 of an order file: keeps it and shows how it would be read. Nothing is used yet. */
+  async uploadOrders(
+    accountId: string,
+    file: UploadedProductFile | undefined,
+    body: { columns?: unknown },
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Choose a .csv or .xlsx file.');
+    }
+    const ext = /\.(csv|xlsx)$/i
+      .exec(file.originalname ?? '')?.[1]
+      ?.toLowerCase();
+    if (!ext) throw new BadRequestException('The file must be .csv or .xlsx.');
+    if (file.size > MAX_PRODUCT_FILE) {
+      throw new BadRequestException('The file is larger than 10 MB.');
+    }
+    const options = uploadOptions(
+      { columns: body?.columns, file_name: file.originalname },
+      'orders',
+      ORDER_FIELDS,
+      'an order',
+    );
+    await this.aiReplyOf(accountId);
+    const upload_id = `${randomUUID()}.${ext}`;
+    await this.s3.send(
+      new PutObjectCommand({
+        Bucket: AGENT_BUCKET,
+        Key: orderUploadKey(accountId, upload_id),
+        Body: file.buffer,
+        ServerSideEncryption: 'AES256',
+      }),
+    );
+    const preview = await this.readOrderUpload(accountId, upload_id, options);
+    return { success: true, upload_id, ...preview };
+  }
+
+  /**
+   * Step 2: reads the kept order file again (with the columns the page picked) and makes
+   * it this number's uploaded order list. use_it: also switch the order source to it.
+   */
+  async importOrders(
+    accountId: string,
+    body: {
+      upload_id?: unknown;
+      columns?: unknown;
+      file_name?: unknown;
+      use_it?: unknown;
+    },
+  ) {
+    const uploadId = typeof body?.upload_id === 'string' ? body.upload_id : '';
+    if (!UPLOAD_ID.test(uploadId)) {
+      throw new BadRequestException('upload_id must come from the upload.');
+    }
+    const options = uploadOptions(body, uploadId, ORDER_FIELDS, 'an order');
+    const result = await this.readOrderUpload(
+      accountId,
+      uploadId,
+      options,
+      true,
+    );
+    if (result.saved === true && body.use_it === true) {
+      await this.agentRepository.updateAgent(accountId, {
+        orders: parseOrders({ source: { type: 'upload' } }),
+        updated_at: new Date().toISOString(),
+      });
+    }
+    return { success: true, upload_id: uploadId, ...result };
+  }
+
+  private async readOrderUpload(
+    accountId: string,
+    uploadId: string,
+    options: UploadOptions,
+    save = false,
+  ) {
+    return this.askAgent<Record<string, unknown>>({
+      source: 'orders',
+      action: 'import',
+      account_id: accountId,
+      key: orderUploadKey(accountId, uploadId),
+      file_name: options.file_name,
+      columns: options.columns,
       save,
     });
   }

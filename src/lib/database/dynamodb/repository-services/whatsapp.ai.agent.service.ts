@@ -13,10 +13,15 @@ import type {
 } from '../../../../modules/whatsapp/ai-agent/agent-config';
 import { writeAll } from '../batch-write';
 import { DynamoDBService } from '../dynamodb.service';
+import type { OrdersSetting } from '../../../../modules/whatsapp/ai-agent/agent-orders';
 
 /** What this page saves on the agent item; other tools may have saved more (see updateAgent). */
 export type StoredAgent = AgentConfig &
-  Partial<AgentExtras> & { updated_at: string };
+  Partial<AgentExtras> & {
+    updated_at: string;
+    /** Where order status is looked up (the Orders tab). */
+    orders?: OrdersSetting;
+  };
 export type StoredArticle = AgentArticle & {
   article_id: string;
   chars: number;

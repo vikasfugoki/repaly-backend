@@ -108,6 +108,7 @@ export class WhatsappAiAgentController {
       agent?: unknown;
       customer_phone?: unknown;
       mode?: unknown;
+      orders?: unknown;
     },
   ) {
     return this.answer(
@@ -197,6 +198,82 @@ export class WhatsappAiAgentController {
     return this.answer(
       this.agentService.importProducts(accountId, body),
       'Failed to import the product file',
+    );
+  }
+
+  @WhatsappResourceType('account')
+  @Put('orders')
+  saveOrders(
+    @Param('accountId') accountId: string,
+    @Body() body: { orders?: unknown },
+  ) {
+    return this.answer(
+      this.agentService.saveOrders(accountId, body ?? {}),
+      'Failed to save the order source',
+    );
+  }
+
+  @WhatsappResourceType('account')
+  @Post('orders/status')
+  @HttpCode(200)
+  ordersStatus(
+    @Param('accountId') accountId: string,
+    @Body() body: { orders?: unknown },
+  ) {
+    return this.answer(
+      this.agentService.ordersStatus(accountId, body ?? {}),
+      'Failed to check the order source',
+    );
+  }
+
+  @WhatsappResourceType('account')
+  @Post('orders/try')
+  @HttpCode(200)
+  tryOrders(
+    @Param('accountId') accountId: string,
+    @Body() body: { number?: unknown; phone?: unknown; orders?: unknown },
+  ) {
+    return this.answer(
+      this.agentService.tryOrders(accountId, body ?? {}),
+      'Failed to look up the order',
+    );
+  }
+
+  @WhatsappResourceType('account')
+  @Post('orders/upload')
+  @HttpCode(200)
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+    }),
+  )
+  uploadOrders(
+    @Param('accountId') accountId: string,
+    @UploadedFile() file: UploadedProductFile | undefined,
+    @Body() body: { columns?: unknown },
+  ) {
+    return this.answer(
+      this.agentService.uploadOrders(accountId, file, body ?? {}),
+      'Failed to read the order file',
+    );
+  }
+
+  @WhatsappResourceType('account')
+  @Post('orders/import')
+  @HttpCode(200)
+  importOrders(
+    @Param('accountId') accountId: string,
+    @Body()
+    body: {
+      upload_id?: unknown;
+      columns?: unknown;
+      file_name?: unknown;
+      use_it?: unknown;
+    },
+  ) {
+    return this.answer(
+      this.agentService.importOrders(accountId, body),
+      'Failed to import the order file',
     );
   }
 
