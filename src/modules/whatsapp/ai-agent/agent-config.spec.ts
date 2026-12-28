@@ -3,9 +3,12 @@ import {
   DEFAULT_LABELS,
   extrasOf,
   LIMITS,
+  parseCatalog,
+  parseExtras,
   newAgent,
   parseAgent,
   parseArticle,
+  parseTestChat,
   parseTestMessages,
   SKILL_PRESETS,
 } from './agent-config';
@@ -170,6 +173,128 @@ describe('extrasOf', () => {
   });
 });
 
+describe('parseExtras', () => {
+  it('keeps only what was sent, cleaned', () => {
+    expect(parseExtras({ name: 'Riya' })).toEqual({});
+    expect(
+      parseExtras({
+        reply_mode: 'allowed',
+        allowed_numbers: ['+91 63887 69332', '916388769332', 15557833993],
+        excluded_numbers: [],
+        labels: [{ name: ' Mood ', values: [' Happy ', 'Upset'] }],
+        guardrails: { stock: false },
+        media: { voice: false },
+        catalog: { list: { type: 'url' } }, // its own API
+      }),
+    ).toEqual({
+      reply_mode: 'allowed',
+      allowed_numbers: ['916388769332', '15557833993'],
+      excluded_numbers: [],
+      labels: [{ name: 'Mood', about: '', values: ['Happy', 'Upset'] }],
+      guardrails: {
+        prices_numbers: true,
+        discounts: true,
+        links: true,
+        stock: false,
+        promises: true,
+        payment_review: true,
+      },
+      media: { photos: true, voice: false, documents: false, video: false },
+    });
+  });
+
+  it('round-trips what GET shows', () => {
+    const { extras } = extrasOf(undefined);
+    expect(parseExtras(extras)).toEqual({ ...extras, catalog: undefined });
+  });
+
+  it.each([
+    [{ reply_mode: 'some' }, 'off, allowed or everyone'],
+    [{ allowed_numbers: '919876543210' }, 'must be a list'],
+    [{ allowed_numbers: ['12345'] }, 'country code'],
+    [{ excluded_numbers: Array(201).fill('919876543210') }, 'at most 200'],
+    [{ labels: [{ name: '', values: ['a'] }] }, 'needs a name'],
+    [{ labels: [{ name: 'A', values: [] }] }, '1 to 20 labels'],
+    [{ labels: [{ name: 'A', values: ['x', 'X'] }] }, 'twice'],
+    [
+      {
+        labels: [
+          { name: 'A', values: ['x'] },
+          { name: 'a', values: ['y'] },
+        ],
+      },
+      'two label groups',
+    ],
+    [{ labels: Array(6).fill({ name: 'A', values: ['x'] }) }, 'at most 5'],
+    [{ guardrails: { payment: false } }, 'no switch called "payment"'],
+    [{ guardrails: { stock: 'no' } }, 'true or false'],
+    [{ media: [] }, 'on/off switches'],
+  ])('refuses %j', (body, message) => {
+    expect(() => parseExtras(body)).toThrow(message);
+  });
+});
+
+describe('parseCatalog', () => {
+  it('takes what the agent saved for Byrappa, numbers as text included', () => {
+    const byrappa = {
+      list: {
+        type: 'url',
+        url: 'https://byrappasilk.in/p.csv',
+        refresh_minutes: '30',
+      },
+      live: {
+        type: 'byrappa_api',
+        base_url: 'https://byrappasilk.in/api',
+        store_url: 'https://byrappasilks.in/',
+      },
+      show: {
+        cards: true,
+        max_cards: '5',
+        card_button: 'View saree',
+        mrp: true,
+        link: true,
+        max_products: 5,
+      },
+      spellings: { Kanjivaram: 'Kanchipuram' },
+    };
+    expect(parseCatalog(byrappa)).toEqual({
+      ...byrappa,
+      list: { ...byrappa.list, refresh_minutes: 30 },
+      show: { ...byrappa.show, max_cards: 5 },
+      spellings: { kanjivaram: 'kanchipuram' },
+    });
+    expect(parseCatalog({})).toEqual({
+      list: { type: 'none' },
+      live: { type: 'none' },
+    });
+  });
+
+  it.each([
+    [[], 'must be an object'],
+    [{ token: 'x' }, 'no setting called "token"'],
+    [{ list: { type: 'url', url: 'http://x/p.csv' } }, 'https://'],
+    [
+      { list: { type: 'url', url: 'https://x/p.csv', refresh_minutes: 1 } },
+      '5 to 1440',
+    ],
+    [
+      { list: { type: 'upload', columns: { stock: 'Qty' } } },
+      'no setting called "stock"',
+    ],
+    [{ list: { type: 'upload', currency: 'rupees' } }, 'like INR'],
+    [{ live: { type: 'shopify' } }, 'byrappa_api or none'],
+    [
+      { live: { type: 'byrappa_api', base_url: 'https://shop.in/api' } },
+      'store_url',
+    ],
+    [{ show: { max_cards: 11 } }, '1 to 10'],
+    [{ show: { card_button: 'A very long button text' } }, '1 to 20'],
+    [{ price_age_days: 100 }, '0.5 to 90'],
+  ])('refuses %j', (body, message) => {
+    expect(() => parseCatalog(body)).toThrow(message);
+  });
+});
+
 describe('parseArticle', () => {
   it('needs a title and a text', () => {
     expect(parseArticle({ title: ' Returns ', text: ' 7 days ' })).toEqual({
@@ -180,6 +305,37 @@ describe('parseArticle', () => {
     expect(() =>
       parseArticle({ title: 'x', text: 'x'.repeat(LIMITS.articleText + 1) }),
     ).toThrow('at most 20000');
+  });
+});
+
+describe('parseTestChat', () => {
+  const typed = [{ from: 'customer', text: 'Price?' }];
+  it('is a blank chat, or a customer’s real chat on this number', () => {
+    expect(parseTestChat({ messages: typed })).toEqual({ messages: typed });
+    expect(
+      parseTestChat({ messages: typed, customer_phone: '+91 98765-43210' }),
+    ).toEqual({
+      messages: typed,
+      customer_phone: '919876543210',
+      mode: 'next',
+    });
+    expect(
+      parseTestChat({
+        customer_phone: 919876543210,
+        mode: 'replay',
+        messages: typed,
+      }),
+    ).toEqual({ messages: [], customer_phone: '919876543210', mode: 'replay' });
+  });
+
+  it.each([
+    [{ messages: typed, mode: 'replay' }, 'Pick a customer'],
+    [{ customer_phone: '12345', mode: 'replay' }, 'country code'],
+    [{ customer_phone: { n: 1 }, mode: 'replay' }, 'country code'],
+    [{ customer_phone: '919876543210', mode: 'later' }, 'next or replay'],
+    [{ customer_phone: '919876543210' }, 'must be the customer'],
+  ])('refuses %j', (body, message) => {
+    expect(() => parseTestChat(body)).toThrow(message);
   });
 });
 

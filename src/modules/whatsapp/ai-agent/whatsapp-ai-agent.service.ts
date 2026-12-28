@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { randomUUID } from 'crypto';
 import {
   type StoredArticle,
@@ -22,20 +23,52 @@ import {
   newAgent,
   parseAgent,
   parseArticle,
-  parseTestMessages,
+  parseCatalog,
+  parseExtras,
+  PRODUCT_FIELDS,
+  parseTestChat,
   SKILL_PRESETS,
 } from './agent-config';
+import { shownTurn } from './agent-turns';
 
-/** The Lambda that answers customers. It also answers the test chat, so a test is the real thing. */
-const CHATBOT_FUNCTION = 'whatsapp_processor';
+/**
+ * The Lambda that answers customers (whatsapp_agent). It also answers the test chat,
+ * with the same steps and nothing sent or saved, so a test is the real thing.
+ */
+const AGENT_FUNCTION = 'whatsapp_agent';
+/** whatsapp_agent's private bucket (CATALOG_BUCKET there): uploaded product files go here. */
+const AGENT_BUCKET = 'wa-agent-media-225989378089';
+const MAX_PRODUCT_FILE = 10 * 1024 * 1024;
 
-/** What the test chat returns: see `try_out` in ai_reply.py. */
+/** An uploaded file, as the controller's FileInterceptor gives it. */
+export interface UploadedProductFile {
+  originalname: string;
+  size: number;
+  buffer: Buffer;
+}
+
+/** What the test chat returns: see pipeline/try_out.py in whatsapp_agent. */
 interface TestAnswer {
   reply: string;
-  /** Products it would send after the reply, as text. */
+  /** text | carousel | cta_url, or none when it would not write a reply. */
+  kind: string;
+  /** The product cards it would send with the reply. */
+  cards: Record<string, unknown>[];
+  /** The same products, as text (what the page showed so far). */
   products: string[];
-  /** The tools it used on the way, in order. */
+  /** The tools it used on the way, in order (what the page showed so far). */
   did: Record<string, unknown>[];
+  /** Why it answered this way: [{step, text}]. */
+  steps: { step: string; text: string }[];
+  /** Whether it would give the chat to a person, and why. */
+  hand_over: { needed: boolean; reason: string };
+  /** Whether a real message would get this reply now; never stops the test. */
+  would_reply: { ok: boolean; reason: string; checks: unknown[] };
+  /** The labels it picked: {"Topic": "Price", ...}. */
+  labels: Record<string, string>;
+  /** What the guardrails did with the reply. */
+  guardrails: { status: string; problems: string[] };
+  mode: string;
 }
 
 /** The saved item without its keys and dates. */
@@ -45,6 +78,65 @@ const configOf = ({
   skills,
   actions,
 }: AgentConfig): AgentConfig => ({ name, instructions, skills, actions });
+
+/** The columns the page picked and the currency of an upload, checked before anything is kept. */
+interface UploadOptions {
+  file_name: string;
+  columns?: Record<string, string>;
+  currency?: string;
+}
+
+function uploadOptions(
+  body: { columns?: unknown; currency?: unknown; file_name?: unknown },
+  fallbackName: string,
+): UploadOptions {
+  let columns: Record<string, string> | undefined;
+  if (body.columns !== undefined && body.columns !== '') {
+    // A form upload sends it as JSON text.
+    let given: unknown = body.columns;
+    if (typeof given === 'string') {
+      try {
+        given = JSON.parse(given);
+      } catch {
+        throw new BadRequestException('columns must be {"field": "column"}.');
+      }
+    }
+    if (!given || typeof given !== 'object' || Array.isArray(given)) {
+      throw new BadRequestException('columns must be {"field": "column"}.');
+    }
+    columns = {};
+    for (const [field, column] of Object.entries(given)) {
+      if (!(PRODUCT_FIELDS as readonly string[]).includes(field)) {
+        throw new BadRequestException(
+          `${field} is not a product field (${PRODUCT_FIELDS.join(', ')}).`,
+        );
+      }
+      if (typeof column !== 'string' || !column.trim()) {
+        throw new BadRequestException(`The column for ${field} needs a name.`);
+      }
+      columns[field] = column;
+    }
+  }
+  const currency =
+    body.currency === undefined || body.currency === ''
+      ? undefined
+      : String(body.currency as string).toUpperCase();
+  if (currency !== undefined && !/^[A-Z]{3}$/.test(currency)) {
+    throw new BadRequestException('The currency must be a code like INR.');
+  }
+  return {
+    file_name:
+      typeof body.file_name === 'string' && body.file_name.trim()
+        ? body.file_name.slice(0, 200)
+        : fallbackName,
+    columns,
+    currency,
+  };
+}
+
+/** Where the backend keeps an uploaded product file; whatsapp_agent only reads files here. */
+const uploadKey = (accountId: string, uploadId: string) =>
+  `catalog/${accountId}/uploads/${uploadId}`;
 
 const shownArticle = (article: Omit<StoredArticle, 'text'>) => ({
   id: article.article_id,
@@ -61,6 +153,7 @@ const shownArticle = (article: Omit<StoredArticle, 'text'>) => ({
 @Injectable()
 export class WhatsappAiAgentService {
   private readonly lambda: LambdaClient;
+  private readonly s3: S3Client;
 
   constructor(
     private readonly agentRepository: WhatsappAiAgentRepositoryService,
@@ -69,13 +162,15 @@ export class WhatsappAiAgentService {
     private readonly shopifyRepository: WhatsappShopifyConnectionRepositoryService,
     environmentService: EnvironmentService,
   ) {
-    this.lambda = new LambdaClient({
+    const aws = {
       region: environmentService.getEnvVariable('AWS_REGION'),
       credentials: {
         accessKeyId: environmentService.getEnvVariable('AWS_ACCESS_ID'),
         secretAccessKey: environmentService.getEnvVariable('AWS_SECRET_KEY'),
       },
-    });
+    };
+    this.lambda = new LambdaClient(aws);
+    this.s3 = new S3Client(aws);
   }
 
   async get(accountId: string) {
@@ -109,7 +204,10 @@ export class WhatsappAiAgentService {
   }
 
   /** Saves the agent, whether the AI answers at all, or both. */
-  async save(accountId: string, body: { agent?: unknown; enabled?: unknown }) {
+  async save(
+    accountId: string,
+    body: { agent?: unknown; enabled?: unknown; confirm_everyone?: unknown },
+  ) {
     const { agent, enabled } = body ?? {};
     if (agent === undefined && enabled === undefined) {
       throw new BadRequestException('Send agent, enabled or both.');
@@ -119,6 +217,19 @@ export class WhatsappAiAgentService {
     }
     const settings = await this.aiReplyOf(accountId);
     const config = agent === undefined ? undefined : parseAgent(agent);
+    const extras = agent === undefined ? {} : parseExtras(agent);
+    if (extras.reply_mode === 'everyone') {
+      const saved = extrasOf(
+        (await this.agentRepository.getAgent(accountId)) as
+          | Record<string, unknown>
+          | undefined,
+      ).extras.reply_mode;
+      if (saved !== 'everyone' && body.confirm_everyone !== true) {
+        throw new BadRequestException(
+          'The AI would answer every customer of this number. Send confirm_everyone: true to do that.',
+        );
+      }
+    }
 
     if (enabled && !hasDetails(settings)) {
       const known = config ?? (await this.agentRepository.getAgent(accountId));
@@ -133,6 +244,7 @@ export class WhatsappAiAgentService {
     if (config) {
       await this.agentRepository.updateAgent(accountId, {
         ...config,
+        ...extras,
         updated_at: new Date().toISOString(),
       });
     }
@@ -205,31 +317,28 @@ export class WhatsappAiAgentService {
   // ---- trying it out --------------------------------------------------------
 
   /** Answers a pretend chat. Nothing is saved or sent on WhatsApp. `agent` is what is on the screen, saved or not. */
-  async test(accountId: string, body: { messages?: unknown; agent?: unknown }) {
-    const messages = parseTestMessages(body?.messages);
+  /**
+   * Answers a test chat with the settings on the screen: blank, or in a customer's
+   * real chat on this number (the agent only finds chats of this number).
+   */
+  async test(
+    accountId: string,
+    body: {
+      messages?: unknown;
+      agent?: unknown;
+      customer_phone?: unknown;
+      mode?: unknown;
+    },
+  ) {
+    const chat = parseTestChat(body);
     const agent = body.agent === undefined ? undefined : parseAgent(body.agent);
 
-    const response = await this.lambda.send(
-      new InvokeCommand({
-        FunctionName: CHATBOT_FUNCTION,
-        Payload: JSON.stringify({
-          source: 'repaly.ai_agent_test',
-          account_id: accountId,
-          messages,
-          agent,
-        }),
-      }),
-    );
-    const answer = JSON.parse(
-      response.Payload?.transformToString() || '{}',
-    ) as Partial<TestAnswer> & { error?: string };
-    if (response.FunctionError) {
-      console.error('The AI agent test failed:', answer);
-      throw new BadGatewayException(
-        'The AI could not answer just now. Please try again.',
-      );
-    }
-    if (answer.error) throw new BadRequestException(answer.error);
+    const answer = await this.askAgent<Partial<TestAnswer>>({
+      source: 'agent_test',
+      account_id: accountId,
+      ...chat,
+      agent,
+    });
     // A deployed Lambda from before test chats takes this for an empty queue.
     if (typeof answer.reply !== 'string') {
       throw new BadGatewayException('Test chats are not available yet.');
@@ -237,12 +346,243 @@ export class WhatsappAiAgentService {
     return {
       success: true,
       reply: answer.reply,
+      kind: answer.kind ?? (answer.reply ? 'text' : 'none'),
+      cards: answer.cards ?? [],
       products: answer.products ?? [],
       did: answer.did ?? [],
+      steps: answer.steps ?? [],
+      hand_over: answer.hand_over ?? { needed: false, reason: '' },
+      would_reply: answer.would_reply ?? { ok: true, reason: '', checks: [] },
+      labels: answer.labels ?? {},
+      guardrails: answer.guardrails ?? { status: '', problems: [] },
+      mode: answer.mode ?? chat.mode ?? 'blank',
     };
   }
 
+  // ---- products ---------------------------------------------------------------
+
+  /** Saves where products come from and how they are shown (the Products tab). */
+  async saveCatalog(accountId: string, body: { catalog?: unknown }) {
+    const catalog = parseCatalog(body?.catalog);
+    await this.aiReplyOf(accountId);
+    await this.agentRepository.updateAgent(accountId, {
+      catalog,
+      updated_at: new Date().toISOString(),
+    });
+    return this.catalogStatus(accountId, {});
+  }
+
+  /**
+   * Is the product source working: how many products, how old, examples, the error.
+   * `catalog` = the setting on the screen, to check it before saving.
+   */
+  async catalogStatus(accountId: string, body: { catalog?: unknown }) {
+    const catalog =
+      body?.catalog === undefined ? undefined : parseCatalog(body.catalog);
+    const status = await this.askAgent<Record<string, unknown>>({
+      source: 'catalog',
+      action: 'status',
+      account_id: accountId,
+      catalog,
+    });
+    return { success: true, ...status };
+  }
+
+  /** What the agent would find for a product code, or for words (and a price range). */
+  async tryCatalog(
+    accountId: string,
+    body: {
+      code?: unknown;
+      words?: unknown;
+      price_min?: unknown;
+      price_max?: unknown;
+      catalog?: unknown;
+    },
+  ) {
+    const text = (value: unknown, max: number) =>
+      typeof value === 'string' ? value.trim().slice(0, max) : '';
+    const code = text(body?.code, 60);
+    const words = text(body?.words, 200);
+    if (!code && !words) {
+      throw new BadRequestException('Type a product code or some words.');
+    }
+    const price = (value: unknown, label: string) => {
+      if (value === undefined || value === null || value === '') return 0;
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new BadRequestException(`${label} must be a price.`);
+      }
+      return Math.round(n);
+    };
+    const found = await this.askAgent<Record<string, unknown>>({
+      source: 'catalog',
+      action: 'try',
+      account_id: accountId,
+      code,
+      words,
+      price_min: price(body?.price_min, 'price_min'),
+      price_max: price(body?.price_max, 'price_max'),
+      catalog:
+        body?.catalog === undefined ? undefined : parseCatalog(body.catalog),
+    });
+    return { success: true, ...found };
+  }
+
+  /**
+   * Step 1 of a product file: keeps the file and shows how it would be read
+   * (columns, counts, examples). Nothing is used until it is imported.
+   */
+  async uploadProducts(
+    accountId: string,
+    file: UploadedProductFile | undefined,
+    body: { columns?: unknown; currency?: unknown },
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Choose a .csv or .xlsx file.');
+    }
+    const ext = /\.(csv|xlsx)$/i
+      .exec(file.originalname ?? '')?.[1]
+      ?.toLowerCase();
+    if (!ext) throw new BadRequestException('The file must be .csv or .xlsx.');
+    if (file.size > MAX_PRODUCT_FILE) {
+      throw new BadRequestException('The file is larger than 10 MB.');
+    }
+    const options = uploadOptions(
+      { ...body, file_name: file.originalname },
+      'products',
+    );
+    await this.aiReplyOf(accountId);
+    const upload_id = `${randomUUID()}.${ext}`;
+    await this.s3.send(
+      new PutObjectCommand({
+        Bucket: AGENT_BUCKET,
+        Key: uploadKey(accountId, upload_id),
+        Body: file.buffer,
+        ServerSideEncryption: 'AES256',
+      }),
+    );
+    const preview = await this.readUpload(accountId, upload_id, options);
+    return { success: true, upload_id, ...preview };
+  }
+
+  /**
+   * Step 2: reads the kept file again (with the columns the page picked) and makes it
+   * this number's uploaded product list. use_it: also switch the product list to it.
+   */
+  async importProducts(
+    accountId: string,
+    body: {
+      upload_id?: unknown;
+      columns?: unknown;
+      currency?: unknown;
+      file_name?: unknown;
+      use_it?: unknown;
+    },
+  ) {
+    const uploadId = typeof body?.upload_id === 'string' ? body.upload_id : '';
+    if (!/^[0-9a-f-]{36}\.(csv|xlsx)$/.test(uploadId)) {
+      throw new BadRequestException('upload_id must come from the upload.');
+    }
+    const result = await this.readUpload(
+      accountId,
+      uploadId,
+      uploadOptions(body, uploadId),
+      true,
+    );
+    if (result.saved === true && body.use_it === true) {
+      const saved = (await this.agentRepository.getAgent(accountId)) as
+        | Record<string, unknown>
+        | undefined;
+      const catalog = parseCatalog({
+        ...((saved?.catalog as Record<string, unknown> | undefined) ?? {}),
+        list: { type: 'upload' },
+      });
+      await this.agentRepository.updateAgent(accountId, {
+        catalog,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    return { success: true, upload_id: uploadId, ...result };
+  }
+
+  private async readUpload(
+    accountId: string,
+    uploadId: string,
+    options: UploadOptions,
+    save = false,
+  ) {
+    return this.askAgent<Record<string, unknown>>({
+      source: 'catalog',
+      action: 'import',
+      account_id: accountId,
+      key: uploadKey(accountId, uploadId),
+      ...options,
+      save,
+    });
+  }
+
+  /** Calls whatsapp_agent directly and returns its answer; its {error} is the user's message. */
+  private async askAgent<T>(payload: Record<string, unknown>): Promise<T> {
+    const response = await this.lambda.send(
+      new InvokeCommand({
+        FunctionName: AGENT_FUNCTION,
+        Payload: JSON.stringify(payload),
+      }),
+    );
+    const answer = JSON.parse(
+      response.Payload?.transformToString() || '{}',
+    ) as T & { error?: string };
+    if (response.FunctionError) {
+      console.error(`whatsapp_agent ${String(payload.source)} failed:`, answer);
+      throw new BadGatewayException(
+        'The AI could not answer just now. Please try again.',
+      );
+    }
+    if (answer.error) throw new BadRequestException(answer.error);
+    return answer;
+  }
+
   // ---- what it left for the team --------------------------------------------
+
+  /**
+   * Why it answered as it did in one real chat: its turns, newest first, a page at a
+   * time. next_before: pass it as `before` for the next page (null: no more).
+   */
+  async listTurns(
+    accountId: string,
+    customerPhone: string,
+    query: { limit?: unknown; before?: unknown } = {},
+  ) {
+    const customer = String(customerPhone ?? '').replace(/\D/g, '');
+    if (customer.length < 8 || customer.length > 15) {
+      throw new BadRequestException(
+        'The customer’s number must have its country code, like 919876543210.',
+      );
+    }
+    const limit = query.limit === undefined ? 20 : Number(query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new BadRequestException('limit must be 1 to 50.');
+    }
+    const before =
+      query.before === undefined ? undefined : Number(query.before);
+    if (before !== undefined && (!Number.isInteger(before) || before <= 0)) {
+      throw new BadRequestException(
+        'before must be a turn time from this list.',
+      );
+    }
+    const rows = await this.agentRepository.listTurns(
+      accountId,
+      customer,
+      limit,
+      before,
+    );
+    const turns = rows.map(shownTurn);
+    return {
+      success: true,
+      turns,
+      next_before: turns.length === limit ? (turns.at(-1)?.at ?? null) : null,
+    };
+  }
 
   /** The chats it gave to a person, newest first, then those it only saved details in. */
   async listChats(accountId: string) {

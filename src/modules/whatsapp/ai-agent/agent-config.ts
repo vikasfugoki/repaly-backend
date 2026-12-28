@@ -168,6 +168,333 @@ export function extrasOf(item: Record<string, unknown> | undefined): {
   };
 }
 
+/** The settings of AgentExtras the page can save (the product source has its own API). */
+export type SavedExtras = Partial<Omit<AgentExtras, 'catalog'>>;
+
+/**
+ * Checks the extra settings the form sent, each only when it was sent (a missing one
+ * stays as saved). Throws a message for the user.
+ */
+export function parseExtras(body: unknown): SavedExtras {
+  const given = (body ?? {}) as Record<string, unknown>;
+  const out: SavedExtras = {};
+  if (given.reply_mode !== undefined) {
+    if (!REPLY_MODES.includes(given.reply_mode as ReplyMode)) {
+      throw new BadRequestException(
+        'reply_mode must be off, allowed or everyone.',
+      );
+    }
+    out.reply_mode = given.reply_mode as ReplyMode;
+  }
+  for (const key of ['allowed_numbers', 'excluded_numbers'] as const) {
+    if (given[key] !== undefined) out[key] = phoneList(given[key], key);
+  }
+  if (given.labels !== undefined) out.labels = labelGroups(given.labels);
+  if (given.guardrails !== undefined) {
+    out.guardrails = switches(
+      given.guardrails,
+      DEFAULT_GUARDRAILS,
+      'guardrails',
+    );
+  }
+  if (given.media !== undefined) {
+    out.media = switches(given.media, DEFAULT_MEDIA, 'media');
+  }
+  return out;
+}
+
+function phoneList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value))
+    throw new BadRequestException(`${label} must be a list.`);
+  if (value.length > LIMITS.numbers) {
+    throw new BadRequestException(
+      `${label} can have at most ${LIMITS.numbers} numbers.`,
+    );
+  }
+  const numbers = value.map((v) => {
+    const digits = plain(v).replace(/\D/g, '');
+    if (digits.length < 8 || digits.length > 15) {
+      throw new BadRequestException(
+        `${JSON.stringify(v)} in ${label} is not a phone number with its country code, like 919876543210.`,
+      );
+    }
+    return digits;
+  });
+  return [...new Set(numbers)];
+}
+
+function labelGroups(value: unknown): LabelGroup[] {
+  if (!Array.isArray(value))
+    throw new BadRequestException('labels must be a list.');
+  if (value.length > LIMITS.labelGroups) {
+    throw new BadRequestException(
+      `You can have at most ${LIMITS.labelGroups} label groups.`,
+    );
+  }
+  const names = new Set<string>();
+  return value.map((group) => {
+    const g = (group && typeof group === 'object' ? group : {}) as Record<
+      string,
+      unknown
+    >;
+    const name = plain(g.name).trim();
+    if (!name || name.length > LIMITS.labelName) {
+      throw new BadRequestException(
+        `Each label group needs a name of at most ${LIMITS.labelName} characters.`,
+      );
+    }
+    if (names.has(name.toLowerCase())) {
+      throw new BadRequestException(
+        `There are two label groups called "${name}".`,
+      );
+    }
+    names.add(name.toLowerCase());
+    const about = plain(g.about).trim();
+    if (about.length > LIMITS.labelAbout) {
+      throw new BadRequestException(
+        `What "${name}" is about can be at most ${LIMITS.labelAbout} characters.`,
+      );
+    }
+    const values = Array.isArray(g.values)
+      ? g.values.map((v) => plain(v).trim())
+      : [];
+    if (!values.length || values.length > LIMITS.labelValues) {
+      throw new BadRequestException(
+        `"${name}" needs 1 to ${LIMITS.labelValues} labels.`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const v of values) {
+      if (!v || v.length > LIMITS.labelValue) {
+        throw new BadRequestException(
+          `Each label of "${name}" needs 1 to ${LIMITS.labelValue} characters.`,
+        );
+      }
+      if (seen.has(v.toLowerCase())) {
+        throw new BadRequestException(`"${name}" has the label "${v}" twice.`);
+      }
+      seen.add(v.toLowerCase());
+    }
+    return { name, about, values };
+  });
+}
+
+/** All the switches: the defaults with what was sent on top. Unknown names are refused. */
+function switches<K extends string>(
+  value: unknown,
+  standard: Record<K, boolean>,
+  label: string,
+): Record<K, boolean> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new BadRequestException(`${label} must be a set of on/off switches.`);
+  }
+  const out = { ...standard };
+  for (const [key, on] of Object.entries(value)) {
+    if (!(key in standard)) {
+      throw new BadRequestException(`${label} has no switch called "${key}".`);
+    }
+    if (typeof on !== 'boolean') {
+      throw new BadRequestException(`${label}.${key} must be true or false.`);
+    }
+    out[key as K] = on;
+  }
+  return out;
+}
+
+/** The product fields a file's columns can be matched to (products/lists.py). */
+export const PRODUCT_FIELDS = [
+  'code',
+  'name',
+  'price',
+  'mrp',
+  'url',
+  'image',
+  'pre_order',
+] as const;
+const LIST_TYPES = ['none', 'url', 'upload'];
+/** Live checks whatsapp_agent knows (products/__init__.py). */
+const LIVE_TYPES = ['none', 'byrappa_api'];
+
+/**
+ * Checks a product source setting (see products/__init__.py in whatsapp_agent):
+ * list (url | upload | none), live (byrappa_api | none), show, spellings,
+ * price_age_days. Returns what to save. Throws a message for the user.
+ */
+export function parseCatalog(value: unknown): Record<string, unknown> {
+  const c = objectOf(value, 'catalog');
+  allowOnly(
+    c,
+    ['list', 'live', 'show', 'spellings', 'price_age_days'],
+    'catalog',
+  );
+  const out: Record<string, unknown> = {};
+
+  const list = objectOf(c.list ?? { type: 'none' }, 'catalog.list');
+  allowOnly(
+    list,
+    ['type', 'url', 'refresh_minutes', 'columns', 'currency'],
+    'catalog.list',
+  );
+  if (!LIST_TYPES.includes(plain(list.type))) {
+    throw new BadRequestException(
+      'catalog.list.type must be url, upload or none.',
+    );
+  }
+  out.list = { type: plain(list.type) };
+  if (list.type === 'url') {
+    const url = plain(list.url).trim();
+    if (!/^https:\/\/[^\s]{4,500}$/.test(url)) {
+      throw new BadRequestException(
+        'The product list link must start with https://.',
+      );
+    }
+    Object.assign(out.list as object, {
+      url,
+      refresh_minutes: wholeNumber(
+        list.refresh_minutes ?? 30,
+        5,
+        1440,
+        'How often the list is read (minutes)',
+      ),
+    });
+  }
+  if (list.type !== 'none') {
+    if (list.columns !== undefined) {
+      const columns = objectOf(list.columns, 'catalog.list.columns');
+      allowOnly(columns, [...PRODUCT_FIELDS], 'catalog.list.columns');
+      for (const [field, column] of Object.entries(columns)) {
+        if (!plain(column).trim() || plain(column).length > 100) {
+          throw new BadRequestException(
+            `The column for ${field} needs a name.`,
+          );
+        }
+      }
+      (out.list as Record<string, unknown>).columns = columns;
+    }
+    if (list.currency !== undefined) {
+      if (!/^[A-Z]{3}$/.test(plain(list.currency))) {
+        throw new BadRequestException('The currency must be a code like INR.');
+      }
+      (out.list as Record<string, unknown>).currency = list.currency;
+    }
+  }
+
+  const live = objectOf(c.live ?? { type: 'none' }, 'catalog.live');
+  allowOnly(live, ['type', 'base_url', 'store_url'], 'catalog.live');
+  if (!LIVE_TYPES.includes(plain(live.type))) {
+    throw new BadRequestException(
+      'catalog.live.type must be byrappa_api or none.',
+    );
+  }
+  out.live = { type: plain(live.type) };
+  if (live.type === 'byrappa_api') {
+    for (const key of ['base_url', 'store_url'] as const) {
+      const url = plain(live[key]).trim();
+      if (!/^https:\/\/[^\s]{4,300}$/.test(url)) {
+        throw new BadRequestException(
+          `catalog.live.${key} must start with https://.`,
+        );
+      }
+      (out.live as Record<string, unknown>)[key] = url;
+    }
+  }
+
+  if (c.show !== undefined) {
+    const show = objectOf(c.show, 'catalog.show');
+    allowOnly(
+      show,
+      ['cards', 'max_cards', 'card_button', 'mrp', 'link', 'max_products'],
+      'catalog.show',
+    );
+    const shown: Record<string, unknown> = {};
+    for (const key of ['cards', 'mrp', 'link'] as const) {
+      if (show[key] !== undefined)
+        shown[key] = switchOf(show[key], `catalog.show.${key}`, true);
+    }
+    if (show.max_cards !== undefined)
+      shown.max_cards = wholeNumber(
+        show.max_cards,
+        1,
+        10,
+        'Cards in one reply',
+      );
+    if (show.max_products !== undefined) {
+      shown.max_products = wholeNumber(
+        show.max_products,
+        1,
+        10,
+        'Products in one reply',
+      );
+    }
+    if (show.card_button !== undefined) {
+      const button = plain(show.card_button).trim();
+      if (!button || button.length > 20) {
+        throw new BadRequestException(
+          'The card button needs 1 to 20 characters.',
+        );
+      }
+      shown.card_button = button;
+    }
+    out.show = shown;
+  }
+
+  if (c.spellings !== undefined) {
+    const spellings = objectOf(c.spellings, 'catalog.spellings');
+    const entries = Object.entries(spellings);
+    if (entries.length > 100) {
+      throw new BadRequestException('You can have at most 100 spellings.');
+    }
+    out.spellings = Object.fromEntries(
+      entries.map(([word, means]) => {
+        const to = plain(means).trim().toLowerCase();
+        if (!word.trim() || word.length > 40 || !to || to.length > 40) {
+          throw new BadRequestException(
+            'Each spelling needs a word and what it means (at most 40 characters).',
+          );
+        }
+        return [word.trim().toLowerCase(), to];
+      }),
+    );
+  }
+  if (c.price_age_days !== undefined) {
+    const days = Number(plain(c.price_age_days));
+    if (!Number.isFinite(days) || days < 0.5 || days > 90) {
+      throw new BadRequestException(
+        'Prices can be quoted from a list 0.5 to 90 days old.',
+      );
+    }
+    out.price_age_days = days;
+  }
+  return out;
+}
+
+function allowOnly(
+  value: Record<string, unknown>,
+  keys: string[],
+  label: string,
+) {
+  const unknown = Object.keys(value).find((key) => !keys.includes(key));
+  if (unknown) {
+    throw new BadRequestException(
+      `${label} has no setting called "${unknown}".`,
+    );
+  }
+}
+
+/** A whole number, also as text ("30"), from min to max. */
+function wholeNumber(
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  const n = Number(plain(value));
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new BadRequestException(`${label} must be ${min} to ${max}.`);
+  }
+  return n;
+}
+
 /** Text or a number as text; anything else is no text. */
 const plain = (value: unknown): string =>
   typeof value === 'string' || typeof value === 'number' ? String(value) : '';
@@ -241,6 +568,12 @@ export const LIMITS = {
   allArticles: 300_000,
   testMessages: 30,
   testMessage: 2000,
+  numbers: 200,
+  labelGroups: 5,
+  labelName: 40,
+  labelAbout: 200,
+  labelValues: 20,
+  labelValue: 40,
 };
 
 /** 0: the AI stays quiet until someone gives the chat back to it. */
@@ -524,6 +857,49 @@ export interface TestMessage {
 }
 
 /** The test chat so far. It ends with what the customer wrote. */
+/**
+ * A test chat: blank (only the typed messages), or in a customer's real chat on this
+ * number: `next` = the typed message comes after that chat, `replay` = the customer's
+ * last messages there are answered again (nothing is typed).
+ */
+export interface TestChat {
+  messages: TestMessage[];
+  customer_phone?: string;
+  mode?: 'next' | 'replay';
+}
+
+export function parseTestChat(body: unknown): TestChat {
+  const { messages, customer_phone, mode } = (body ?? {}) as Input;
+  if (
+    customer_phone === undefined ||
+    customer_phone === null ||
+    customer_phone === ''
+  ) {
+    if (mode !== undefined && mode !== null) {
+      throw new BadRequestException('Pick a customer’s chat to replay it.');
+    }
+    return { messages: parseTestMessages(messages) };
+  }
+  const phone =
+    typeof customer_phone === 'string' || typeof customer_phone === 'number'
+      ? String(customer_phone).replace(/\D/g, '')
+      : '';
+  if (phone.length < 8 || phone.length > 15) {
+    throw new BadRequestException(
+      'The customer’s number must have its country code, like 919876543210.',
+    );
+  }
+  const chosen = mode ?? 'next';
+  if (chosen !== 'next' && chosen !== 'replay') {
+    throw new BadRequestException('mode must be next or replay.');
+  }
+  return {
+    customer_phone: phone,
+    mode: chosen,
+    messages: chosen === 'replay' ? [] : parseTestMessages(messages),
+  };
+}
+
 export function parseTestMessages(value: unknown): TestMessage[] {
   const messages = listOf(value, 'messages', LIMITS.testMessages).map(
     ({ from, text }): TestMessage => {

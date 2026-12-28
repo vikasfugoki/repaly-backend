@@ -31,6 +31,16 @@ jest.mock('@aws-sdk/client-lambda', () => ({
   },
 }));
 
+const s3Put = jest.fn<(command: any) => Promise<any>>();
+jest.mock('@aws-sdk/client-s3', () => ({
+  S3Client: class {
+    send = (command: any) => s3Put(command);
+  },
+  PutObjectCommand: class {
+    constructor(readonly input: any) {}
+  },
+}));
+
 import { newAgent } from './agent-config';
 import { WhatsappAiAgentService } from './whatsapp-ai-agent.service';
 
@@ -43,6 +53,8 @@ describe('WhatsappAiAgentService', () => {
   let articles: Map<string, any>;
   let chats: any[];
   let store: any;
+  let turns: any[];
+  let turnQueries: any[];
   let service: WhatsappAiAgentService;
 
   beforeEach(() => {
@@ -51,7 +63,10 @@ describe('WhatsappAiAgentService', () => {
     articles = new Map();
     chats = [];
     store = undefined;
+    turns = [];
+    turnQueries = [];
     invoke.mockReset();
+    s3Put.mockReset();
     service = new WhatsappAiAgentService(
       {
         getAgent: async () => agent,
@@ -66,6 +81,13 @@ describe('WhatsappAiAgentService', () => {
         putArticle: async (_: string, article: any) =>
           articles.set(article.article_id, article),
         deleteArticle: async (_: string, id: string) => articles.delete(id),
+        listTurns: async (...args: any[]) => {
+          turnQueries.push(args);
+          const [, , limit, before] = args;
+          return turns
+            .filter((t) => before === undefined || t.turn_at < before)
+            .slice(0, limit);
+        },
       } as any,
       {
         listAgentChats: async () => chats,
@@ -154,6 +176,38 @@ describe('WhatsappAiAgentService', () => {
       catalog: { list: { type: 'url', url: 'https://x/p.csv' } },
     });
     expect(shown.defaults).toEqual(['guardrails']);
+  });
+
+  it('saves who gets replies, labels, guardrails and media when they are sent', async () => {
+    agent = { ...newAgent(), catalog: { list: { type: 'url' } } };
+    await service.save(ACCOUNT, {
+      agent: {
+        ...newAgent(),
+        reply_mode: 'allowed',
+        allowed_numbers: ['+91 63887 69332'],
+        guardrails: { stock: false },
+        catalog: { list: { type: 'upload' } },
+      },
+    });
+    expect(agent).toMatchObject({
+      reply_mode: 'allowed',
+      allowed_numbers: ['916388769332'],
+      guardrails: { stock: false, discounts: true },
+      catalog: { list: { type: 'url' } }, // not from this API
+    });
+    expect(agent).not.toHaveProperty('labels');
+  });
+
+  it('turns replies on for every customer only when asked twice', async () => {
+    agent = { ...newAgent(), reply_mode: 'allowed' };
+    const everyone = { agent: { ...newAgent(), reply_mode: 'everyone' } };
+    await expect(service.save(ACCOUNT, everyone)).rejects.toThrow(
+      'confirm_everyone',
+    );
+    expect(agent.reply_mode).toBe('allowed');
+    await service.save(ACCOUNT, { ...everyone, confirm_everyone: true });
+    expect(agent.reply_mode).toBe('everyone');
+    await service.save(ACCOUNT, everyone); // already everyone: saving again is fine
   });
 
   it('keeps what the page does not save, such as labels and the catalog', async () => {
@@ -260,26 +314,80 @@ describe('WhatsappAiAgentService', () => {
     ).rejects.toThrow('at most 50');
   });
 
-  it('tries out what is on the screen with the real chatbot', async () => {
-    answer({ reply: 'Haan ji', products: [], did: [{ action: 'open_skill' }] });
+  it('tries out what is on the screen with the real agent', async () => {
+    const steps = [{ step: 'Understood', text: 'price' }];
+    const cards = [{ code: 'S1', name: 'Red silk' }];
+    answer({
+      reply: 'Haan ji',
+      kind: 'carousel',
+      cards,
+      products: ['Red silk, code S1'],
+      did: [{ action: 'open_skill' }],
+      steps,
+      hand_over: { needed: false, reason: '' },
+      would_reply: { ok: true, reason: '', checks: [] },
+      labels: { Topic: 'Price' },
+      guardrails: { status: 'pass', problems: [] },
+      mode: 'blank',
+    });
     const messages = [{ from: 'customer', text: 'Hi' }];
     await expect(
       service.test(ACCOUNT, { messages, agent: { name: 'Riya' } }),
     ).resolves.toEqual({
       success: true,
       reply: 'Haan ji',
-      products: [],
+      kind: 'carousel',
+      cards,
+      products: ['Red silk, code S1'],
       did: [{ action: 'open_skill' }],
+      steps,
+      hand_over: { needed: false, reason: '' },
+      would_reply: { ok: true, reason: '', checks: [] },
+      labels: { Topic: 'Price' },
+      guardrails: { status: 'pass', problems: [] },
+      mode: 'blank',
     });
     const { FunctionName, Payload } = invoke.mock.calls[0][0].input;
-    expect(FunctionName).toBe('whatsapp_processor');
+    expect(FunctionName).toBe('whatsapp_agent');
     expect(JSON.parse(Payload)).toEqual({
-      source: 'repaly.ai_agent_test',
+      source: 'agent_test',
       account_id: ACCOUNT,
       messages,
       agent: { ...newAgent(), name: 'Riya' },
     });
     expect(agent).toBeUndefined();
+  });
+
+  it('tests in a customer’s real chat: the next message, or the last one again', async () => {
+    answer({ reply: 'Ok' });
+    await expect(
+      service.test(ACCOUNT, {
+        customer_phone: '+91 63887 69332',
+        mode: 'replay',
+      }),
+    ).resolves.toMatchObject({
+      reply: 'Ok',
+      kind: 'text',
+      cards: [],
+      steps: [],
+      hand_over: { needed: false },
+      would_reply: { ok: true },
+      mode: 'replay',
+    });
+    expect(JSON.parse(invoke.mock.calls[0][0].input.Payload)).toEqual({
+      source: 'agent_test',
+      account_id: ACCOUNT,
+      customer_phone: '916388769332',
+      mode: 'replay',
+      messages: [],
+    });
+    const messages = [{ from: 'customer', text: 'COD?' }];
+    await service.test(ACCOUNT, { customer_phone: '916388769332', messages });
+    expect(JSON.parse(invoke.mock.calls[1][0].input.Payload)).toMatchObject({
+      customer_phone: '916388769332',
+      mode: 'next',
+      messages,
+    });
   });
 
   it('says why a test did not work', async () => {
@@ -292,6 +400,177 @@ describe('WhatsappAiAgentService', () => {
     await expect(test()).rejects.toThrow('could not answer just now');
     answer({ batchItemFailures: [] });
     await expect(test()).rejects.toThrow('not available yet');
+  });
+
+  const payloads = () =>
+    invoke.mock.calls.map(([command]) => JSON.parse(command.input.Payload));
+
+  it('saves the product source and shows whether it works', async () => {
+    agent = { ...newAgent(), labels: [] };
+    answer({ setup: { list: 'url' }, list: { ok: true, products: 737 } });
+    const shown = await service.saveCatalog(ACCOUNT, {
+      catalog: { list: { type: 'url', url: 'https://x/p.csv' } },
+    });
+    expect(shown).toMatchObject({ success: true, list: { products: 737 } });
+    expect(agent.catalog).toEqual({
+      list: { type: 'url', url: 'https://x/p.csv', refresh_minutes: 30 },
+      live: { type: 'none' },
+    });
+    expect(agent.labels).toEqual([]); // the rest stays
+    expect(payloads()[0]).toEqual({
+      source: 'catalog',
+      action: 'status',
+      account_id: ACCOUNT,
+    });
+    await expect(
+      service.saveCatalog(ACCOUNT, { catalog: { list: { type: 'ftp' } } }),
+    ).rejects.toThrow('url, upload or none');
+  });
+
+  it('checks a product source on the screen and tries codes and words', async () => {
+    answer({ list: [{ code: 'AA1' }], live: [], errors: [] });
+    await service.catalogStatus(ACCOUNT, {
+      catalog: { list: { type: 'upload' } },
+    });
+    await expect(
+      service.tryCatalog(ACCOUNT, { words: ' red silk ', price_max: '3000' }),
+    ).resolves.toMatchObject({ success: true, list: [{ code: 'AA1' }] });
+    expect(payloads()).toEqual([
+      {
+        source: 'catalog',
+        action: 'status',
+        account_id: ACCOUNT,
+        catalog: { list: { type: 'upload' }, live: { type: 'none' } },
+      },
+      {
+        source: 'catalog',
+        action: 'try',
+        account_id: ACCOUNT,
+        code: '',
+        words: 'red silk',
+        price_min: 0,
+        price_max: 3000,
+      },
+    ]);
+    await expect(service.tryCatalog(ACCOUNT, {})).rejects.toThrow(
+      'code or some words',
+    );
+    await expect(
+      service.tryCatalog(ACCOUNT, { code: 'AA1', price_min: -5 }),
+    ).rejects.toThrow('must be a price');
+    answer({ error: 'No product source is set up.' });
+    await expect(service.tryCatalog(ACCOUNT, { code: 'AA1' })).rejects.toThrow(
+      'No product source',
+    );
+  });
+
+  it('keeps an uploaded product file, shows it, then imports it', async () => {
+    answer({ ok: true, products: 2, saved: false, columns: { code: 'SKU' } });
+    const file = {
+      originalname: 'Sarees.CSV',
+      size: 20,
+      buffer: Buffer.from('SKU,Name\nAA1,Red'),
+    };
+    const preview = await service.uploadProducts(ACCOUNT, file, {
+      columns: '{"name": "Name"}',
+    });
+    expect(preview).toMatchObject({ success: true, products: 2, saved: false });
+    const uploadId = preview.upload_id;
+    expect(uploadId).toMatch(/^[0-9a-f-]{36}\.csv$/);
+    expect(s3Put.mock.calls[0][0].input).toMatchObject({
+      Bucket: 'wa-agent-media-225989378089',
+      Key: `catalog/${ACCOUNT}/uploads/${uploadId}`,
+      ServerSideEncryption: 'AES256',
+    });
+    expect(payloads()[0]).toEqual({
+      source: 'catalog',
+      action: 'import',
+      account_id: ACCOUNT,
+      key: `catalog/${ACCOUNT}/uploads/${uploadId}`,
+      file_name: 'Sarees.CSV',
+      columns: { name: 'Name' },
+      save: false,
+    });
+
+    agent = {
+      ...newAgent(),
+      catalog: {
+        list: { type: 'url', url: 'https://x/p.csv' },
+        live: {
+          type: 'byrappa_api',
+          base_url: 'https://shop.in/api',
+          store_url: 'https://shop.in/',
+        },
+      },
+    };
+    answer({ ok: true, products: 2, saved: true });
+    await service.importProducts(ACCOUNT, { upload_id: uploadId });
+    expect(payloads()[1]).toMatchObject({ save: true });
+    expect(agent.catalog.list.type).toBe('url'); // not switched unless asked
+    await service.importProducts(ACCOUNT, {
+      upload_id: uploadId,
+      use_it: true,
+    });
+    expect(agent.catalog).toEqual({
+      list: { type: 'upload' },
+      live: {
+        type: 'byrappa_api',
+        base_url: 'https://shop.in/api',
+        store_url: 'https://shop.in/',
+      },
+    });
+  });
+
+  it('refuses product files it cannot take', async () => {
+    const file = (originalname: string, size = 5) => ({
+      originalname,
+      size,
+      buffer: Buffer.from('x'),
+    });
+    await expect(
+      service.uploadProducts(ACCOUNT, undefined, {}),
+    ).rejects.toThrow('Choose a .csv or .xlsx');
+    await expect(
+      service.uploadProducts(ACCOUNT, file('list.pdf'), {}),
+    ).rejects.toThrow('must be .csv or .xlsx');
+    await expect(
+      service.uploadProducts(ACCOUNT, file('list.csv', 11 * 1024 * 1024), {}),
+    ).rejects.toThrow('larger than 10 MB');
+    await expect(
+      service.uploadProducts(ACCOUNT, file('list.csv'), { columns: '{bad' }),
+    ).rejects.toThrow('columns must be');
+    await expect(
+      service.importProducts(ACCOUNT, { upload_id: '../../999/products.json' }),
+    ).rejects.toThrow('must come from the upload');
+    expect(s3Put).not.toHaveBeenCalled();
+  });
+
+  it('shows why it answered in a chat, a page at a time', async () => {
+    turns = [3000, 2000, 1000].map((turn_at) => ({ turn_at, step: 'sent' }));
+    const first = await service.listTurns(ACCOUNT, '+91 63887 69332', {
+      limit: '2',
+    });
+    expect(first.turns.map((t) => [t.at, t.outcome])).toEqual([
+      [3000, 'Replied'],
+      [2000, 'Replied'],
+    ]);
+    expect(first.next_before).toBe(2000);
+    expect(turnQueries[0]).toEqual([ACCOUNT, '916388769332', 2, undefined]);
+    const next = await service.listTurns(ACCOUNT, '916388769332', {
+      limit: '2',
+      before: '2000',
+    });
+    expect(next.turns.map((t) => t.at)).toEqual([1000]);
+    expect(next.next_before).toBeNull();
+    await expect(service.listTurns(ACCOUNT, '123')).rejects.toThrow(
+      'country code',
+    );
+    await expect(
+      service.listTurns(ACCOUNT, '916388769332', { limit: '500' }),
+    ).rejects.toThrow('1 to 50');
+    await expect(
+      service.listTurns(ACCOUNT, '916388769332', { before: 'x' }),
+    ).rejects.toThrow('turn time');
   });
 
   it('lists the chats waiting for a person first', async () => {

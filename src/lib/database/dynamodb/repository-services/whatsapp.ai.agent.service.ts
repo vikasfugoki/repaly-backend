@@ -9,11 +9,14 @@ import {
 import type {
   AgentArticle,
   AgentConfig,
+  AgentExtras,
 } from '../../../../modules/whatsapp/ai-agent/agent-config';
 import { writeAll } from '../batch-write';
 import { DynamoDBService } from '../dynamodb.service';
 
-export type StoredAgent = AgentConfig & { updated_at: string };
+/** What this page saves on the agent item; other tools may have saved more (see updateAgent). */
+export type StoredAgent = AgentConfig &
+  Partial<AgentExtras> & { updated_at: string };
 export type StoredArticle = AgentArticle & {
   article_id: string;
   chars: number;
@@ -21,6 +24,8 @@ export type StoredArticle = AgentArticle & {
 };
 
 const AGENT = 'agent';
+/** Written by whatsapp_agent (core/turns.py), read here. */
+const TURNS_TABLE = 'wa_agent_turns';
 const articleKey = (article_id: string) => `article#${article_id}`;
 
 /**
@@ -48,7 +53,10 @@ export class WhatsappAiAgentRepositoryService {
    * Saves these fields of the agent and keeps every other field of the item as
    * it is. Creates the item when there is none yet.
    */
-  async updateAgent(account_id: string, agent: StoredAgent) {
+  async updateAgent(
+    account_id: string,
+    agent: Partial<StoredAgent> & { updated_at: string },
+  ) {
     const fields = Object.entries(agent).filter(([, v]) => v !== undefined);
     await this.client.send(
       new UpdateCommand({
@@ -115,6 +123,35 @@ export class WhatsappAiAgentRepositoryService {
         DeleteRequest: { Key: { account_id, item_key: item_key as string } },
       })),
     );
+  }
+
+  /**
+   * The turns whatsapp_agent saved for one chat (table wa_agent_turns, key
+   * conversation_id = "<phone_number_id>#<customer>", turn_at = epoch ms), newest
+   * first; `before` = turn_at of the last one shown, for the next page.
+   */
+  async listTurns(
+    phone_number_id: string,
+    customer_phone: string,
+    limit: number,
+    before?: number,
+  ): Promise<Record<string, unknown>[]> {
+    const response = await this.client.send(
+      new QueryCommand({
+        TableName: TURNS_TABLE,
+        KeyConditionExpression:
+          before === undefined
+            ? 'conversation_id = :c'
+            : 'conversation_id = :c AND turn_at < :b',
+        ExpressionAttributeValues: {
+          ':c': `${phone_number_id}#${customer_phone}`,
+          ...(before === undefined ? {} : { ':b': before }),
+        },
+        ScanIndexForward: false,
+        Limit: limit,
+      }),
+    );
+    return (response.Items ?? []) as Record<string, unknown>[];
   }
 
   private async get(account_id: string, item_key: string) {
