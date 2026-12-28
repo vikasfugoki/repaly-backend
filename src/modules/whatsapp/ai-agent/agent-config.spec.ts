@@ -1,5 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  DEFAULT_LABELS,
+  extrasOf,
   LIMITS,
   newAgent,
   parseAgent,
@@ -62,6 +64,32 @@ describe('parseAgent', () => {
     ]);
   });
 
+  it('stays quiet until resumed (0) unless hours are given, also as text', () => {
+    expect(newAgent().actions.hand_over.pause_hours).toBe(0);
+    const hours = (pause_hours: unknown) =>
+      parseAgent({ actions: { hand_over: { pause_hours } } }).actions.hand_over
+        .pause_hours;
+    expect(hours(undefined)).toBe(0);
+    expect(hours(0)).toBe(0);
+    expect(hours('0')).toBe(0); // how older tools saved it
+    expect(hours('5')).toBe(5);
+    expect(hours(72)).toBe(72);
+  });
+
+  it('keeps what a skill collects, and leaves it out when there is nothing', () => {
+    const [paid, plain] = parseAgent({
+      skills: [
+        skill({
+          name: 'Paid',
+          collect: ['payment_details', 'payment_screenshot', 'payment_details'],
+        }),
+        skill({ collect: [] }),
+      ],
+    }).skills;
+    expect(paid.collect).toEqual(['payment_details', 'payment_screenshot']);
+    expect(plain).not.toHaveProperty('collect');
+  });
+
   it('accepts every skill it offers to start from', () => {
     expect(parseAgent({ skills: SKILL_PRESETS }).skills).toHaveLength(
       SKILL_PRESETS.length,
@@ -83,8 +111,20 @@ describe('parseAgent', () => {
       { skills: Array.from({ length: 21 }, (_, n) => skill({ name: `${n}` })) },
       'at most 20 skills',
     ],
-    [{ actions: { hand_over: { pause_hours: 0 } } }, '1 to 72 hours'],
-    [{ actions: { hand_over: { pause_hours: '5' } } }, '1 to 72 hours'],
+    [{ actions: { hand_over: { pause_hours: -1 } } }, '1 to 72 hours'],
+    [{ actions: { hand_over: { pause_hours: 73 } } }, '1 to 72 hours'],
+    [{ actions: { hand_over: { pause_hours: 1.5 } } }, '1 to 72 hours'],
+    [{ actions: { hand_over: { pause_hours: 'soon' } } }, '1 to 72 hours'],
+    [{ skills: [skill({ collect: 'name' })] }, 'must be a list'],
+    [{ skills: [skill({ collect: ['Name!'] })] }, 'wrong name'],
+    [
+      {
+        skills: [
+          skill({ collect: Array.from({ length: 11 }, (_, n) => `k${n}`) }),
+        ],
+      },
+      'at most 10 things',
+    ],
     [{ actions: { save_details: { on: true } } }, 'at least one detail'],
     [
       {
@@ -94,6 +134,39 @@ describe('parseAgent', () => {
     ],
   ])('refuses %j', (body, message) => {
     expect(() => parseAgent(body)).toThrow(message);
+  });
+});
+
+describe('extrasOf', () => {
+  it('reads saved settings the way whatsapp_agent does', () => {
+    const { extras, defaults } = extrasOf({
+      reply_mode: ' EVERYONE ',
+      excluded_numbers: ['91-98765 43210', 'staff', 9198765, '91-98765 43210'],
+      labels: [
+        { name: ' ', values: ['x'] },
+        { name: 'Topic', values: [' ', 'Price'] },
+      ],
+      guardrails: { stock: false, discounts: 'no', unknown: false },
+      catalog: { show: { cards: true } },
+    });
+    expect(extras.reply_mode).toBe('everyone');
+    expect(extras.excluded_numbers).toEqual(['919876543210', '9198765']);
+    expect(extras.labels).toEqual([
+      { name: 'Topic', about: '', values: ['Price'] },
+    ]);
+    expect(extras.guardrails).toMatchObject({ stock: false, discounts: true });
+    expect(extras.guardrails).not.toHaveProperty('unknown');
+    expect(extras.catalog).toBeNull(); // no list and no live check: no products
+    expect(defaults).toEqual(['media']);
+  });
+
+  it('uses the defaults for an unknown mode, no labels and nothing saved', () => {
+    expect(extrasOf({ reply_mode: 'sometimes' }).extras.reply_mode).toBe('off');
+    expect(extrasOf({ labels: [] }).extras.labels).toEqual([]); // removed them all
+    const none = extrasOf(undefined);
+    expect(none.extras.labels).toEqual(DEFAULT_LABELS);
+    expect(none.extras.labels).not.toBe(DEFAULT_LABELS);
+    expect(none.defaults).toHaveLength(7);
   });
 });
 

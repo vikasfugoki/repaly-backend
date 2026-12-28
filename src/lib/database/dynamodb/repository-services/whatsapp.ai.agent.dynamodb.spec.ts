@@ -69,8 +69,8 @@ const url = process.env.DYNAMODB_LOCAL_URL;
       updated_at: 'now',
     });
     await expect(agents.getAgent(mine)).resolves.toBeUndefined();
-    await agents.putAgent(mine, agent);
-    await agents.putAgent(other, agent);
+    await agents.updateAgent(mine, agent);
+    await agents.updateAgent(other, agent);
     const long = 'नीति '.repeat(4000);
     for (let n = 0; n < 30; n++)
       await agents.putArticle(mine, article(`a${n}`, long));
@@ -87,6 +87,34 @@ const url = process.env.DYNAMODB_LOCAL_URL;
     await expect(agents.listArticles(mine)).resolves.toEqual([]);
     await expect(agents.getAgent(mine)).resolves.toBeUndefined();
     await expect(agents.getAgent(other)).resolves.toBeDefined();
+  });
+
+  it('saving the agent keeps the fields this page does not save', async () => {
+    const mine = account();
+    await client.send(
+      new PutCommand({
+        TableName: 'whatsapp_ai_agents',
+        Item: {
+          account_id: mine,
+          item_key: 'agent',
+          ...newAgent(),
+          labels: [{ name: 'Mood', values: ['Happy'] }],
+          catalog: { list: { type: 'url', url: 'https://x/p.csv' } },
+          reply_mode: 'allowed',
+        },
+      }),
+    );
+    await agents.updateAgent(mine, {
+      ...newAgent(),
+      name: 'Riya',
+      updated_at: 'now',
+    });
+    await expect(agents.getAgent(mine)).resolves.toMatchObject({
+      name: 'Riya',
+      labels: [{ name: 'Mood', values: ['Happy'] }],
+      catalog: { list: { type: 'url', url: 'https://x/p.csv' } },
+      reply_mode: 'allowed',
+    });
   });
 
   it('finds the chats the agent left something in, and resumes one', async () => {

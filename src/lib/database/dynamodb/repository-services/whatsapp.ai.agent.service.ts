@@ -4,6 +4,7 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
+  UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import type {
   AgentArticle,
@@ -24,7 +25,9 @@ const articleKey = (article_id: string) => `article#${article_id}`;
 
 /**
  * The AI agent of a WhatsApp number and what it knows. This backend writes it;
- * the `whatsapp_processor` Lambda reads all of it for every customer message.
+ * the `whatsapp_processor` and `whatsapp_agent` Lambdas read all of it for every
+ * customer message. The agent item may hold more than this page saves (labels,
+ * catalog, guardrails, media, reply rules), so saving it never replaces the item.
  *   - `account_id` (partition key) = phone_number_id
  *   - `item_key` (sort key) = `agent` | `article#<id>`
  */
@@ -41,8 +44,25 @@ export class WhatsappAiAgentRepositoryService {
     return (await this.get(account_id, AGENT)) as StoredAgent | undefined;
   }
 
-  async putAgent(account_id: string, agent: StoredAgent) {
-    await this.put(account_id, AGENT, agent);
+  /**
+   * Saves these fields of the agent and keeps every other field of the item as
+   * it is. Creates the item when there is none yet.
+   */
+  async updateAgent(account_id: string, agent: StoredAgent) {
+    const fields = Object.entries(agent).filter(([, v]) => v !== undefined);
+    await this.client.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key: { account_id, item_key: AGENT },
+        UpdateExpression: `SET ${fields.map((_, n) => `#f${n} = :v${n}`).join(', ')}`,
+        ExpressionAttributeNames: Object.fromEntries(
+          fields.map(([key], n) => [`#f${n}`, key]),
+        ),
+        ExpressionAttributeValues: Object.fromEntries(
+          fields.map(([, value], n) => [`:v${n}`, value]),
+        ),
+      }),
+    );
   }
 
   async getArticle(

@@ -17,6 +17,7 @@ import { EnvironmentService } from '../../utils/environment/environment.service'
 import { listAiReplyFields, type StoredAiReply } from '../whatsapp-ai-reply';
 import {
   type AgentConfig,
+  extrasOf,
   LIMITS,
   newAgent,
   parseAgent,
@@ -84,12 +85,18 @@ export class WhatsappAiAgentService {
       this.agentRepository.listArticles(accountId),
       this.shopifyRepository.getConnection(accountId),
     ]);
+    const { extras, defaults } = extrasOf(
+      agent as Record<string, unknown> | undefined,
+    );
     return {
       success: true,
       enabled: settings.enabled === true,
       /** False: what is shown are the defaults, and the chatbot runs without an agent. */
       saved: agent !== undefined,
-      agent: agent ? configOf(agent) : newAgent(),
+      /** What the page edits, then what it only shows for now (PUT keeps those as they are). */
+      agent: { ...(agent ? configOf(agent) : newAgent()), ...extras },
+      /** The settings of `agent` that are not saved, so the agent uses its defaults. */
+      defaults,
       updated_at: agent?.updated_at ?? null,
       articles: articles
         .sort((a, b) => a.title.localeCompare(b.title))
@@ -124,7 +131,7 @@ export class WhatsappAiAgentService {
     }
 
     if (config) {
-      await this.agentRepository.putAgent(accountId, {
+      await this.agentRepository.updateAgent(accountId, {
         ...config,
         updated_at: new Date().toISOString(),
       });

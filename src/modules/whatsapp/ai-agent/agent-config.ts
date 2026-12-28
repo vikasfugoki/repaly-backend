@@ -25,6 +25,12 @@ export interface AgentSkill {
   when: string;
   steps: string;
   on: boolean;
+  /**
+   * What the agent keeps from a chat when this skill is used: `payment_details`,
+   * `payment_screenshot`, a customer detail (`name`, `phone`, `email`, `address`,
+   * `city`, `pincode`) or the key of a detail to save. Left out: nothing.
+   */
+  collect?: string[];
 }
 
 /** Something to remember about a customer. */
@@ -32,6 +38,183 @@ export interface DetailField {
   key: string;
   label: string;
   about: string;
+}
+
+/**
+ * Settings of the agent that this page does not save yet. They are on the same
+ * item (other tools write them) and `whatsapp_agent` reads them; GET shows them,
+ * PUT leaves them as they are. The defaults are the ones whatsapp_agent uses.
+ */
+export interface AgentExtras {
+  /** Who gets AI replies: nobody, only `allowed_numbers`, or every customer. */
+  reply_mode: ReplyMode;
+  /** Digits only, with the country code. */
+  allowed_numbers: string[];
+  /** Never get AI replies, in any mode. */
+  excluded_numbers: string[];
+  /** The groups of labels the AI picks one value from on every message. */
+  labels: LabelGroup[];
+  /** What the agent reads from photos, voice notes, files and videos. */
+  media: Record<MediaKind, boolean>;
+  /** What a reply must never say. Payment confirmations are always blocked. */
+  guardrails: Record<Guardrail, boolean>;
+  /** Where products come from and how they are shown; null: no products. */
+  catalog: Record<string, unknown> | null;
+}
+
+export type ReplyMode = 'off' | 'allowed' | 'everyone';
+export interface LabelGroup {
+  name: string;
+  about: string;
+  values: string[];
+}
+export type MediaKind = 'photos' | 'voice' | 'documents' | 'video';
+export type Guardrail =
+  | 'prices_numbers'
+  | 'discounts'
+  | 'links'
+  | 'stock'
+  | 'promises'
+  | 'payment_review';
+
+const REPLY_MODES: ReplyMode[] = ['off', 'allowed', 'everyone'];
+
+/** Same as DEFAULT_LABELS in whatsapp_agent/pipeline/context.py. */
+export const DEFAULT_LABELS: LabelGroup[] = [
+  {
+    name: 'Topic',
+    about: 'What this message is about. One per turn.',
+    values: [
+      'Product',
+      'Price',
+      'Order status',
+      'Payment',
+      'Return',
+      'Complaint',
+      'Other',
+    ],
+  },
+  {
+    name: 'Stage',
+    about: 'Where the chat is. Moves forward over days.',
+    values: ['New', 'Interested', 'Payment pending', 'Ordered', 'Delivered'],
+  },
+  {
+    name: 'Mood',
+    about: 'How the customer feels right now.',
+    values: ['Happy', 'Neutral', 'Upset', 'Angry'],
+  },
+];
+
+/** Same as DEFAULT_MEDIA in whatsapp_agent/pipeline/context.py. */
+export const DEFAULT_MEDIA: Record<MediaKind, boolean> = {
+  photos: true,
+  voice: true,
+  documents: false,
+  video: false,
+};
+
+/** Same as DEFAULT_GUARDRAILS in whatsapp_agent/pipeline/check.py: all on. */
+export const DEFAULT_GUARDRAILS: Record<Guardrail, boolean> = {
+  prices_numbers: true,
+  discounts: true,
+  links: true,
+  stock: true,
+  promises: true,
+  payment_review: true,
+};
+
+/**
+ * The extra settings of a saved agent item, read the way whatsapp_agent reads
+ * them (agent.py / load.py), and which of them are the defaults.
+ */
+export function extrasOf(item: Record<string, unknown> | undefined): {
+  extras: AgentExtras;
+  defaults: (keyof AgentExtras)[];
+} {
+  const row = item ?? {};
+  const defaults: (keyof AgentExtras)[] = [];
+  const own = (key: keyof AgentExtras) => {
+    const has = row[key] !== undefined && row[key] !== null;
+    if (!has) defaults.push(key);
+    return has;
+  };
+  const hasRules = ['reply_mode', 'allowed_numbers', 'excluded_numbers'].some(
+    (key) => row[key] !== undefined,
+  );
+  if (!hasRules)
+    defaults.push('reply_mode', 'allowed_numbers', 'excluded_numbers');
+  const mode = plain(row.reply_mode).trim().toLowerCase() as ReplyMode;
+
+  const labels = own('labels') ? labelsOf(row.labels) : null;
+  if (own('labels') && labels === null) defaults.push('labels');
+  const catalog = own('catalog') ? catalogOf(row.catalog) : null;
+
+  return {
+    extras: {
+      reply_mode: REPLY_MODES.includes(mode) ? mode : 'off',
+      allowed_numbers: numbersOf(row.allowed_numbers),
+      excluded_numbers: numbersOf(row.excluded_numbers),
+      labels:
+        labels ?? DEFAULT_LABELS.map((g) => ({ ...g, values: [...g.values] })),
+      media: switchesOf(own('media') ? row.media : undefined, DEFAULT_MEDIA),
+      guardrails: switchesOf(
+        own('guardrails') ? row.guardrails : undefined,
+        DEFAULT_GUARDRAILS,
+      ),
+      catalog,
+    },
+    defaults: [...new Set(defaults)],
+  };
+}
+
+/** Text or a number as text; anything else is no text. */
+const plain = (value: unknown): string =>
+  typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+
+/** Digits only, no duplicates; anything else is left out (as the agent does). */
+function numbersOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const numbers = value
+    .map((v) => plain(v).replace(/\D/g, ''))
+    .filter((v) => v.length > 0);
+  return [...new Set(numbers)];
+}
+
+/** Saved groups, cleaned; null when not a list (the defaults are used). [] is kept. */
+function labelsOf(value: unknown): LabelGroup[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.flatMap((group) => {
+    if (!group || typeof group !== 'object') return [];
+    const g = group as Record<string, unknown>;
+    const name = plain(g.name).trim();
+    const values = Array.isArray(g.values)
+      ? g.values.map((v) => plain(v).trim()).filter(Boolean)
+      : [];
+    if (!name || !values.length) return [];
+    return [{ name, about: plain(g.about).trim(), values }];
+  });
+}
+
+/** The defaults, with each saved true/false on top of them. */
+function switchesOf<K extends string>(
+  value: unknown,
+  standard: Record<K, boolean>,
+): Record<K, boolean> {
+  const out = { ...standard };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [key, on] of Object.entries(value)) {
+      if (key in standard && typeof on === 'boolean') out[key as K] = on;
+    }
+  }
+  return out;
+}
+
+/** A product source the agent can use (it needs a list, a live check or both). */
+function catalogOf(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const c = value as Record<string, unknown>;
+  return c.list || c.live || c.source ? c : null;
 }
 
 export interface AgentArticle {
@@ -46,6 +229,7 @@ export const LIMITS = {
   skillName: 60,
   skillWhen: 300,
   skillSteps: 4000,
+  collect: 10,
   actionWhen: 300,
   fields: 10,
   fieldLabel: 40,
@@ -59,7 +243,8 @@ export const LIMITS = {
   testMessage: 2000,
 };
 
-const DEFAULT_PAUSE_HOURS = 12;
+/** 0: the AI stays quiet until someone gives the chat back to it. */
+const DEFAULT_PAUSE_HOURS = 0;
 
 /** What the form starts with when nothing was saved yet. */
 export const newAgent = (): AgentConfig => ({
@@ -173,14 +358,19 @@ export function parseAgent(body: unknown): AgentConfig {
   const products = partOf(actions.products, 'actions.products');
   const standard = newAgent().actions;
 
-  const pauseHours = handOver.pause_hours ?? DEFAULT_PAUSE_HOURS;
+  // Saved before as text ("0") by older tools: a whole number in text is fine.
+  const given = handOver.pause_hours ?? DEFAULT_PAUSE_HOURS;
+  const pauseHours =
+    typeof given === 'string' && /^\s*\d+\s*$/.test(given)
+      ? Number(given)
+      : given;
   if (
     !Number.isInteger(pauseHours) ||
-    (pauseHours as number) < 1 ||
+    (pauseHours as number) < 0 ||
     (pauseHours as number) > LIMITS.pauseHours
   ) {
     throw new BadRequestException(
-      `The AI can stay quiet for 1 to ${LIMITS.pauseHours} hours.`,
+      `The AI can stay quiet until someone resumes the chat (0) or for 1 to ${LIMITS.pauseHours} hours.`,
     );
   }
 
@@ -247,8 +437,32 @@ function parseSkills(value: unknown): AgentSkill[] {
         true,
       ),
       on: switchOf(skill.on, `"${name}" on`, true),
+      ...collectOf(skill.collect, name),
     };
   });
+}
+
+/** A skill's `collect` list, kept as it was saved (see AgentSkill). */
+function collectOf(value: unknown, name: string): { collect?: string[] } {
+  if (value === undefined || value === null) return {};
+  if (!Array.isArray(value)) {
+    throw new BadRequestException(`What "${name}" collects must be a list.`);
+  }
+  if (value.length > LIMITS.collect) {
+    throw new BadRequestException(
+      `"${name}" can collect at most ${LIMITS.collect} things.`,
+    );
+  }
+  const keys = value.map((key) => {
+    if (typeof key !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(key)) {
+      throw new BadRequestException(
+        `"${name}" collects something with a wrong name: ${JSON.stringify(key)}.`,
+      );
+    }
+    return key;
+  });
+  const collect = [...new Set(keys)];
+  return collect.length ? { collect } : {};
 }
 
 function parseFields(value: unknown): DetailField[] {

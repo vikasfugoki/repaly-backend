@@ -55,7 +55,8 @@ describe('WhatsappAiAgentService', () => {
     service = new WhatsappAiAgentService(
       {
         getAgent: async () => agent,
-        putAgent: async (_: string, saved: any) => (agent = saved),
+        updateAgent: async (_: string, saved: any) =>
+          (agent = { ...agent, ...saved }),
         listArticles: async () =>
           [...articles.values()].map((article) => ({
             ...article,
@@ -107,8 +108,70 @@ describe('WhatsappAiAgentService', () => {
       agent: { ...newAgent(), name: 'Riya' },
     });
     expect(shown).toMatchObject({ enabled: true, saved: true });
-    expect(shown.agent).toEqual({ ...newAgent(), name: 'Riya' });
+    expect(shown.agent).toMatchObject({ ...newAgent(), name: 'Riya' });
     expect(account.ai_reply.updated_time).toBe('old');
+  });
+
+  it('shows the settings the page does not save yet, with the defaults', async () => {
+    let shown = await service.get(ACCOUNT);
+    expect(shown.agent).toMatchObject({
+      reply_mode: 'off',
+      allowed_numbers: [],
+      media: { photos: true, voice: true, documents: false, video: false },
+      guardrails: { stock: true, payment_review: true },
+      catalog: null,
+    });
+    expect(shown.agent.labels.map((g) => g.name)).toEqual([
+      'Topic',
+      'Stage',
+      'Mood',
+    ]);
+    expect(shown.defaults).toEqual(
+      expect.arrayContaining([
+        'reply_mode',
+        'labels',
+        'media',
+        'guardrails',
+        'catalog',
+      ]),
+    );
+
+    agent = {
+      ...newAgent(),
+      updated_at: 'now',
+      reply_mode: 'allowed',
+      allowed_numbers: ['+91 63887 69332'],
+      labels: [{ name: 'Mood', values: ['Happy'] }],
+      media: { voice: false },
+      catalog: { list: { type: 'url', url: 'https://x/p.csv' } },
+    };
+    shown = await service.get(ACCOUNT);
+    expect(shown.agent).toMatchObject({
+      reply_mode: 'allowed',
+      allowed_numbers: ['916388769332'],
+      labels: [{ name: 'Mood', about: '', values: ['Happy'] }],
+      media: { photos: true, voice: false },
+      catalog: { list: { type: 'url', url: 'https://x/p.csv' } },
+    });
+    expect(shown.defaults).toEqual(['guardrails']);
+  });
+
+  it('keeps what the page does not save, such as labels and the catalog', async () => {
+    agent = {
+      ...newAgent(),
+      labels: [{ name: 'Mood', values: ['Happy'] }],
+      catalog: { list: { type: 'url' } },
+      guardrails: { stock: false },
+      reply_mode: 'allowed',
+    };
+    await service.save(ACCOUNT, { agent: { ...newAgent(), name: 'Riya' } });
+    expect(agent).toMatchObject({
+      name: 'Riya',
+      labels: [{ name: 'Mood', values: ['Happy'] }],
+      catalog: { list: { type: 'url' } },
+      guardrails: { stock: false },
+      reply_mode: 'allowed',
+    });
   });
 
   it('turns the AI on and off and keeps the business details', async () => {
