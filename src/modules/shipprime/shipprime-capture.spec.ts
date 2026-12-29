@@ -36,4 +36,13 @@ describe('ShipPrime capture', () => {
     expect(line).not.toContain('sp_secret');
     expect((JSON.parse(line) as { body: string }).body).toBe('{"a":1}');
   });
+
+  it('leaves out the API Gateway copy of the request', () => {
+    const h = safeHeaders({
+      'x-apigateway-event': '%7B%22X-Secret%22%3A%22sp_abc%22%7D',
+      'x-apigateway-context': '{}',
+      accept: '*/*',
+    });
+    expect(Object.keys(h)).toEqual(['accept']);
+  });
 });

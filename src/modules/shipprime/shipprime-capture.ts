@@ -16,6 +16,8 @@ export const safeHeaders = (
 ): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const [name, raw] of Object.entries(headers)) {
+    // Added by API Gateway: a full copy of the request, secret included.
+    if (name.toLowerCase().startsWith('x-apigateway')) continue;
     const value = Array.isArray(raw) ? raw.join(', ') : (raw ?? '');
     out[name] =
       SECRET_HEADER.test(name) || value.startsWith('sp_')
