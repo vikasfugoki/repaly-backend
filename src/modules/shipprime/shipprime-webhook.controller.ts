@@ -22,7 +22,7 @@ type WebhookRequest = {
  * sends (secret headers hidden, long numbers masked) so the real receiver can
  * be built on the exact format. It stores nothing and changes nothing.
  */
-@Controller('shipprime')
+@Controller('whatsapp/shipprime')
 export class ShipprimeWebhookController {
   @Post('webhook/:name')
   @Public()

@@ -83,7 +83,7 @@ async function bootstrap() {
 
   // ShipPrime webhooks: keep the exact body too (a signature is made over it).
   expressApp.use(
-    '/shipprime/webhook',
+    '/whatsapp/shipprime/webhook',
     (req: express.Request & { rawBody?: Buffer }, _res, next) => {
       let data = '';
       req.setEncoding('utf8');
