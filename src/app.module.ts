@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ShipprimeWebhookController } from './modules/shipprime/shipprime-webhook.controller';
 import { ConfigModule } from '@nestjs/config';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -115,7 +116,8 @@ import { InstagramCommentAnalyticsService } from './modules/instagram/instagram-
     WhatsappSheetWorkflowController,
     WhatsappAiAgentController,
     AIController,
-    ShopifyAuthController
+    ShopifyAuthController,
+    ShipprimeWebhookController
   ],
   providers: [
     AppService,

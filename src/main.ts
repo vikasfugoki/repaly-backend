@@ -81,6 +81,22 @@ async function bootstrap() {
     });
   });
 
+  // ShipPrime webhooks: keep the exact body too (a signature is made over it).
+  expressApp.use(
+    '/shipprime/webhook',
+    (req: express.Request & { rawBody?: Buffer }, _res, next) => {
+      let data = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
+        data += chunk;
+      });
+      req.on('end', () => {
+        req.rawBody = Buffer.from(data);
+        next();
+      });
+    },
+  );
+
   // Explicitly tell Express to parse JSON body
   expressApp.use(express.json({ limit: '2mb' }));
 
