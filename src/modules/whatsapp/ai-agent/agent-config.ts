@@ -79,6 +79,13 @@ export type Guardrail =
 
 const REPLY_MODES: ReplyMode[] = ['off', 'allowed', 'everyone'];
 
+/**
+ * Label groups every agent keeps: the WhatsApp inbox filters chats on them
+ * (ai_topic, ai_stage, ai_mood on wa_conversations). Their labels can change;
+ * they cannot be removed or renamed.
+ */
+export const FIXED_LABEL_GROUPS = ['Topic', 'Stage', 'Mood'];
+
 /** Same as DEFAULT_LABELS in whatsapp_agent/pipeline/context.py. */
 export const DEFAULT_LABELS: LabelGroup[] = [
   {
@@ -232,7 +239,7 @@ function labelGroups(value: unknown): LabelGroup[] {
     );
   }
   const names = new Set<string>();
-  return value.map((group) => {
+  const groups = value.map((group) => {
     const g = (group && typeof group === 'object' ? group : {}) as Record<
       string,
       unknown
@@ -277,6 +284,16 @@ function labelGroups(value: unknown): LabelGroup[] {
     }
     return { name, about, values };
   });
+  const missing = FIXED_LABEL_GROUPS.filter(
+    (fixed) =>
+      !groups.some((g) => g.name.toLowerCase() === fixed.toLowerCase()),
+  );
+  if (missing.length) {
+    throw new BadRequestException(
+      `${FIXED_LABEL_GROUPS.join(', ')} are fixed label groups: they cannot be removed or renamed (their labels can be changed). Missing: ${missing.join(', ')}.`,
+    );
+  }
+  return groups;
 }
 
 /** All the switches: the defaults with what was sent on top. Unknown names are refused. */

@@ -181,7 +181,11 @@ describe('parseExtras', () => {
         reply_mode: 'allowed',
         allowed_numbers: ['+91 63887 69332', '916388769332', 15557833993],
         excluded_numbers: [],
-        labels: [{ name: ' Mood ', values: [' Happy ', 'Upset'] }],
+        labels: [
+          { name: ' Mood ', values: [' Happy ', 'Upset'] },
+          { name: 'Topic', values: ['Price'] },
+          { name: 'stage', values: ['New'] },
+        ],
         guardrails: { stock: false },
         media: { voice: false },
         catalog: { list: { type: 'url' } }, // its own API
@@ -190,7 +194,11 @@ describe('parseExtras', () => {
       reply_mode: 'allowed',
       allowed_numbers: ['916388769332', '15557833993'],
       excluded_numbers: [],
-      labels: [{ name: 'Mood', about: '', values: ['Happy', 'Upset'] }],
+      labels: [
+        { name: 'Mood', about: '', values: ['Happy', 'Upset'] },
+        { name: 'Topic', about: '', values: ['Price'] },
+        { name: 'stage', about: '', values: ['New'] },
+      ],
       guardrails: {
         prices_numbers: true,
         discounts: true,
@@ -201,6 +209,32 @@ describe('parseExtras', () => {
       },
       media: { photos: true, voice: false, documents: false, video: false },
     });
+  });
+
+  it('keeps Topic, Stage and Mood: their labels can change, they cannot go', () => {
+    const fixed = (more: object[] = []) => [
+      { name: 'Topic', values: ['Saree', 'Order status'] },
+      { name: 'Stage', values: ['New'] },
+      { name: 'Mood', values: ['Upset'] },
+      ...more,
+    ];
+    expect(parseExtras({ labels: fixed() }).labels?.map((g) => g.name)).toEqual(
+      ['Topic', 'Stage', 'Mood'],
+    );
+    expect(
+      parseExtras({ labels: fixed([{ name: 'Language', values: ['Hindi'] }]) })
+        .labels,
+    ).toHaveLength(4); // more groups are fine
+    for (const labels of [
+      [],
+      fixed().slice(1), // Topic removed
+      [{ name: 'Subject', values: ['x'] }, ...fixed().slice(1)], // renamed
+    ]) {
+      expect(() => parseExtras({ labels })).toThrow('fixed label groups');
+    }
+    expect(() => parseExtras({ labels: fixed().slice(0, 2) })).toThrow(
+      'Missing: Mood',
+    );
   });
 
   it('round-trips what GET shows', () => {

@@ -55,6 +55,7 @@ describe('WhatsappAiAgentService', () => {
   let store: any;
   let turns: any[];
   let turnQueries: any[];
+  let takenBy: string[];
   let service: WhatsappAiAgentService;
 
   beforeEach(() => {
@@ -65,6 +66,7 @@ describe('WhatsappAiAgentService', () => {
     store = undefined;
     turns = [];
     turnQueries = [];
+    takenBy = [];
     invoke.mockReset();
     s3Put.mockReset();
     service = new WhatsappAiAgentService(
@@ -92,6 +94,10 @@ describe('WhatsappAiAgentService', () => {
       {
         listAgentChats: async () => chats,
         resumeAgent: async (_: string, phone: string) => phone === '91',
+        takeOverChat: async (_: string, phone: string, by: string) => {
+          takenBy.push(by);
+          return phone === '91';
+        },
       } as any,
       {
         getAccount: async () => account,
@@ -688,5 +694,15 @@ describe('WhatsappAiAgentService', () => {
       success: true,
     });
     await expect(service.resume(ACCOUNT, '92')).rejects.toThrow('No such chat');
+  });
+
+  it('lets a person take a chat from the AI', async () => {
+    await expect(service.takeOver(ACCOUNT, '91', 'user-7')).resolves.toEqual({
+      success: true,
+    });
+    expect(takenBy).toEqual(['user-7']);
+    await expect(service.takeOver(ACCOUNT, '92', 'user-7')).rejects.toThrow(
+      'No such chat',
+    );
   });
 });

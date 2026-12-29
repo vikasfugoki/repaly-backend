@@ -8,6 +8,7 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -309,6 +310,20 @@ export class WhatsappAiAgentController {
     return this.answer(
       this.agentService.resume(accountId, customerPhone),
       'Failed to give the chat back to the AI',
+    );
+  }
+
+  @WhatsappResourceType('account')
+  @Post('chats/:customerPhone/take-over')
+  @HttpCode(200)
+  takeOver(
+    @Param('accountId') accountId: string,
+    @Param('customerPhone') customerPhone: string,
+    @Req() req: any,
+  ) {
+    return this.answer(
+      this.agentService.takeOver(accountId, customerPhone, req.user?.id),
+      'Failed to take the chat from the AI',
     );
   }
 

@@ -1,7 +1,11 @@
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { randomUUID } from 'crypto';
 import { CreateTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+} from '@aws-sdk/lib-dynamodb';
 
 // Jest does not know the `src/` path the real service imports its settings from.
 jest.mock('../dynamodb.service', () => ({
@@ -10,7 +14,10 @@ jest.mock('../dynamodb.service', () => ({
 
 import { newAgent } from '../../../../modules/whatsapp/ai-agent/agent-config';
 import { WhatsappAiAgentRepositoryService } from './whatsapp.ai.agent.service';
-import { WhatsappConversationRepositoryService } from './whatsapp.conversation.service';
+import {
+  PAUSED_FOREVER,
+  WhatsappConversationRepositoryService,
+} from './whatsapp.conversation.service';
 
 /**
  * Against a real DynamoDB. Skipped unless DYNAMODB_LOCAL_URL points at DynamoDB
@@ -144,5 +151,41 @@ const url = process.env.DYNAMODB_LOCAL_URL;
     await expect(
       conversations.resumeAgent(phone_number_id, 'nobody'),
     ).resolves.toBe(false);
+  });
+
+  it('takes a chat for the team and gives it back', async () => {
+    const phone_number_id = account();
+    await client.send(
+      new PutCommand({
+        TableName: 'wa_conversations',
+        Item: { phone_number_id, customer_phone: '1' },
+      }),
+    );
+    await expect(
+      conversations.takeOverChat(phone_number_id, '1', 'user-7', 100),
+    ).resolves.toBe(true);
+    const row = async () =>
+      (
+        await client.send(
+          new GetCommand({
+            TableName: 'wa_conversations',
+            Key: { phone_number_id, customer_phone: '1' },
+          }),
+        )
+      ).Item ?? {};
+    expect(await row()).toMatchObject({
+      ai_needs_team_at: 100,
+      ai_paused_until: PAUSED_FOREVER,
+      ai_handover: { taken_by: 'user-7', at: 100 },
+    });
+    await expect(conversations.resumeAgent(phone_number_id, '1')).resolves.toBe(
+      true,
+    );
+    const after = await row();
+    expect(after).not.toHaveProperty('ai_needs_team_at');
+    expect(after).not.toHaveProperty('ai_handover');
+    await expect(
+      conversations.takeOverChat(phone_number_id, 'nobody', 'user-7'),
+    ).resolves.toBe(false); // never creates a chat
   });
 });

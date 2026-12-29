@@ -811,6 +811,17 @@ export class WhatsappAiAgentService {
     return { success: true };
   }
 
+  /** A person takes the chat: the AI stays quiet in it until it is resumed. */
+  async takeOver(accountId: string, customerPhone: string, userId: string) {
+    const found = await this.conversationRepository.takeOverChat(
+      accountId,
+      customerPhone,
+      String(userId ?? ''),
+    );
+    if (!found) throw new NotFoundException('No such chat');
+    return { success: true };
+  }
+
   /** The `ai_reply` settings of a connected number. */
   private async aiReplyOf(accountId: string): Promise<StoredAiReply> {
     const account = await this.accountRepository.getAccount(accountId);
