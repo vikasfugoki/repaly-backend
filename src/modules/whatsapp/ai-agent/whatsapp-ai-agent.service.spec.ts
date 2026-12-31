@@ -571,6 +571,36 @@ describe('WhatsappAiAgentService', () => {
     );
   });
 
+  it('looks up a ShipPrime order by AWB, and only with ShipPrime', async () => {
+    answer({ type: 'shipprime', ok: true, orders: 48 });
+    await service.saveOrders(ACCOUNT, {
+      orders: { source: { type: 'shipprime' } },
+    });
+    expect((agent as { orders?: unknown }).orders).toEqual({
+      source: { type: 'shipprime' },
+    });
+
+    answer({ found: [], not_found: true });
+    await service.tryOrders(ACCOUNT, { awb: ' 7741-2093 651 ' });
+    expect(payloads().at(-1)).toMatchObject({
+      source: 'orders',
+      action: 'try',
+      awb: '77412093651',
+      number: '',
+      phone: '',
+    });
+    await expect(
+      service.tryOrders(ACCOUNT, { awb: 'A'.repeat(31) }),
+    ).rejects.toThrow('at most 30');
+    await expect(
+      service.tryOrders(ACCOUNT, {
+        awb: '77412093651',
+        orders: { source: { type: 'upload' } },
+      }),
+    ).rejects.toThrow('only with ShipPrime');
+    await expect(service.tryOrders(ACCOUNT, {})).rejects.toThrow('an AWB');
+  });
+
   it('keeps an uploaded order file, shows it, then uses it', async () => {
     answer({ ok: true, orders: 2, saved: false });
     const file = {

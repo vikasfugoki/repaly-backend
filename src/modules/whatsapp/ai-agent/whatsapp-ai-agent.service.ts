@@ -583,10 +583,18 @@ export class WhatsappAiAgentService {
     return { success: true, ...status };
   }
 
-  /** What the agent would know for an order number, or for a customer's number. */
+  /**
+   * What the agent would know for an order number, a customer's number, or (for
+   * ShipPrime) an AWB.
+   */
   async tryOrders(
     accountId: string,
-    body: { number?: unknown; phone?: unknown; orders?: unknown },
+    body: {
+      number?: unknown;
+      phone?: unknown;
+      awb?: unknown;
+      orders?: unknown;
+    },
   ) {
     const number =
       typeof body?.number === 'string' ? body.number.trim().slice(0, 40) : '';
@@ -594,9 +602,13 @@ export class WhatsappAiAgentService {
       /\D/g,
       '',
     );
-    if (!number && !phone) {
+    const awb =
+      typeof body?.awb === 'string'
+        ? body.awb.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+        : '';
+    if (!number && !phone && !awb) {
       throw new BadRequestException(
-        'Type an order number or a customer’s phone number.',
+        'Type an order number, a customer’s phone number or an AWB.',
       );
     }
     if (phone && (phone.length < 8 || phone.length > 15)) {
@@ -604,16 +616,35 @@ export class WhatsappAiAgentService {
         'The customer’s number must have its country code, like 919876543210.',
       );
     }
+    if (awb.length > 30) {
+      throw new BadRequestException(
+        'An AWB has at most 30 letters and digits.',
+      );
+    }
+    const orders =
+      body?.orders === undefined
+        ? undefined
+        : await this.ordersDraft(accountId, body.orders);
+    if (awb) {
+      const type = (
+        (orders ?? (await this.savedOrders(accountId))) as
+          | { source?: { type?: string } }
+          | undefined
+      )?.source?.type;
+      if (type !== 'shipprime') {
+        throw new BadRequestException(
+          'Looking up by AWB works only with ShipPrime as the order source.',
+        );
+      }
+    }
     const found = await this.askAgent<Record<string, unknown>>({
       source: 'orders',
       action: 'try',
       account_id: accountId,
       number,
       phone,
-      orders:
-        body?.orders === undefined
-          ? undefined
-          : await this.ordersDraft(accountId, body.orders),
+      ...(awb && { awb }),
+      orders,
     });
     return { success: true, ...found };
   }

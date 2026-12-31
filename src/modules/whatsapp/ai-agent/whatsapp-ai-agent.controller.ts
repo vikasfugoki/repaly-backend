@@ -232,7 +232,13 @@ export class WhatsappAiAgentController {
   @HttpCode(200)
   tryOrders(
     @Param('accountId') accountId: string,
-    @Body() body: { number?: unknown; phone?: unknown; orders?: unknown },
+    @Body()
+    body: {
+      number?: unknown;
+      phone?: unknown;
+      awb?: unknown;
+      orders?: unknown;
+    },
   ) {
     return this.answer(
       this.agentService.tryOrders(accountId, body ?? {}),

@@ -19,6 +19,9 @@ describe('parseOrders', () => {
       source: { type: 'none' },
     });
     expect(parseOrders({})).toEqual({ source: { type: 'none' } });
+    expect(parseOrders({ source: { type: 'shipprime' } })).toEqual({
+      source: { type: 'shipprime' },
+    });
     expect(
       parseOrders({
         source: { type: 'upload', columns: { number: 'Order ID' } },
@@ -52,7 +55,12 @@ describe('parseOrders', () => {
 
   it('refuses what the agent could not use', () => {
     const bad = (source: object) => () => parseOrders({ source });
-    expect(bad({ type: 'shopify' })).toThrow('none, upload, url or api');
+    expect(bad({ type: 'shopify' })).toThrow(
+      'none, upload, url, api or shipprime',
+    );
+    expect(bad({ type: 'shipprime', url: 'https://x.in' })).toThrow(
+      'unknown settings: url',
+    );
     expect(bad({ type: 'url', url: 'http://shop.in/o.csv' })).toThrow(
       'https://',
     );

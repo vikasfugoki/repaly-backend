@@ -12,6 +12,10 @@ import { BadRequestException } from '@nestjs/common';
  *       {phone} = their WhatsApp number. A secret value (an API key) is never sent
  *       back to the page: it shows `has_value` and keeps the saved value when the
  *       page sends none.
+ *   { source: { type: 'shipprime' } }
+ *       ShipPrime's webhook (the shipprime_webhook Lambda) keeps each shipment in
+ *       the shipprime_orders table; the agent looks it up there by order number,
+ *       the customer's number or AWB. Nothing to set here.
  */
 
 /** The order fields a file's columns can be picked for. */
@@ -30,7 +34,13 @@ export const ORDER_FIELDS = [
 ] as const;
 export type OrderField = (typeof ORDER_FIELDS)[number];
 
-export const ORDER_SOURCES = ['none', 'upload', 'url', 'api'] as const;
+export const ORDER_SOURCES = [
+  'none',
+  'upload',
+  'url',
+  'api',
+  'shipprime',
+] as const;
 export const PARAM_PLACES = ['query', 'header', 'body'] as const;
 const MAX_PARAMS = 15;
 
@@ -56,7 +66,8 @@ export interface OrdersSetting {
         url: string;
         method: 'GET' | 'POST';
         params: OrderParam[];
-      };
+      }
+    | { type: 'shipprime' };
 }
 
 /** A parameter as the page sees it: a secret's value is left out. */
@@ -179,9 +190,11 @@ export function parseOrders(value: unknown, saved?: unknown): OrdersSetting {
   const src = objectOf(setting.source ?? { type: 'none' }, 'orders.source');
   const type = src.type as OrdersSetting['source']['type'];
   if (!ORDER_SOURCES.includes(type)) {
-    throw bad('orders.source.type must be none, upload, url or api.');
+    throw bad(
+      'orders.source.type must be none, upload, url, api or shipprime.',
+    );
   }
-  if (type === 'none') {
+  if (type === 'none' || type === 'shipprime') {
     onlyKeys(src, ['type'], 'orders.source');
     return { source: { type } };
   }
